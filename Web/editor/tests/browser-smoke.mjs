@@ -655,6 +655,114 @@ try {
   } finally {
     await context.setOffline(false);
   }
+  // Deliberately defer browser I/O completion; use real Wasm editor and synthetic Profiles.
+  await page.locator('#mode-edit').click();
+  await page.evaluate(() => {
+    const original = File.prototype.text;
+    File.prototype.text = function() {
+      if (this.name !== 'delayed-profile.json') return original.call(this);
+      return original.call(this).then(text => new Promise(resolve => {
+        window.releaseProfileRead = () => resolve(text);
+      }));
+    };
+    window.restoreProfileRead = () => { File.prototype.text = original; };
+  });
+  const delayed = {...custom, id: 'user.web.delayed', name: '遅い読込'};
+  const newer = {...custom, id: 'user.web.newer', name: '新しい読込'};
+  const rename = async name => {
+    await page.locator('#profile-title').fill(name);
+    await page.locator('#rename-profile').click();
+  };
+  const importFixture = (name, profile) => page.locator('#profile-file').setInputFiles({
+    name, mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(profile), 'utf8'),
+  });
+  const releaseRead = async () => {
+    await page.evaluate(() => { window.releaseProfileRead(); delete window.releaseProfileRead; });
+  };
+  await importFixture('delayed-profile.json', delayed);
+  await page.waitForFunction(() => typeof window.releaseProfileRead === 'function');
+  await rename('読込中の編集');
+  await releaseRead();
+  await page.waitForFunction(() => document.querySelector('#status')?.textContent?.includes('現在のProfileを保持'));
+  assert.equal(await page.locator('#profile-title').inputValue(), '読込中の編集');
+  assert.ok((await page.locator('#save-info').innerText()).includes('未保存の編集'));
+
+  page.once('dialog', dialog => dialog.accept());
+  await importFixture('delayed-profile.json', delayed);
+  await page.waitForFunction(() => typeof window.releaseProfileRead === 'function');
+  page.once('dialog', dialog => dialog.accept());
+  await importFixture('newer-profile.json', newer);
+  await page.waitForFunction(() => document.querySelector('#profile-name')?.textContent?.includes('新しい読込'));
+  await releaseRead();
+  await page.waitForFunction(() => document.querySelector('#profile-file')?.value === '');
+  assert.equal(await page.locator('#profile-title').inputValue(), '新しい読込');
+  await page.evaluate(() => window.restoreProfileRead());
+
+  // Delay the built-in reset's actual fetch result, then edit before it resolves.
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = function(...args) {
+      const result = original.apply(this, args);
+      if (args[0] !== './default-ja.json') return result;
+      return result.then(response => new Promise(resolve => {
+        window.releaseReset = () => resolve(response);
+      }));
+    };
+    window.restoreReset = () => { window.fetch = original; };
+  });
+  await page.locator('#reset-profile').click();
+  await page.waitForFunction(() => typeof window.releaseReset === 'function');
+  await rename('初期化中の編集');
+  await page.evaluate(() => { window.releaseReset(); window.restoreReset(); });
+  await page.waitForFunction(() => document.querySelector('#status')?.textContent?.includes('現在のProfileを保持'));
+  assert.equal(await page.locator('#profile-title').inputValue(), '初期化中の編集');
+
+  // Defer only delivery of the real IndexedDB readwrite transaction's complete event.
+  // The actual persisted snapshot has already been committed when this barrier is reached.
+  const holdSave = () => page.evaluate(() => {
+    const proto = IDBTransaction.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'oncomplete');
+    Object.defineProperty(proto, 'oncomplete', {...descriptor, set(handler) {
+      if (this.mode === 'readwrite' && this.objectStoreNames.contains('profiles')) {
+        descriptor.set.call(this, event => {
+          window.releaseSave = () => handler.call(this, event);
+        });
+      } else {
+        descriptor.set.call(this, handler);
+      }
+    }});
+    window.restoreSave = () => Object.defineProperty(proto, 'oncomplete', descriptor);
+  });
+  const releaseSave = () => page.evaluate(() => {
+    window.releaseSave(); delete window.releaseSave; window.restoreSave();
+  });
+  await holdSave();
+  await page.locator('#save-local').click();
+  await page.waitForFunction(() => typeof window.releaseSave === 'function');
+  await rename('保存中の編集');
+  await releaseSave();
+  await page.waitForFunction(() => document.querySelector('#status')?.textContent?.includes('以降の編集は未保存'));
+  assert.equal(await page.locator('#profile-title').inputValue(), '保存中の編集');
+  assert.ok((await page.locator('#save-info').innerText()).includes('未保存の編集'));
+
+  await holdSave();
+  await page.locator('#save-local').click();
+  await page.waitForFunction(() => typeof window.releaseSave === 'function');
+  page.once('dialog', dialog => dialog.accept());
+  await importFixture('different-profile.json', delayed);
+  await page.waitForFunction(() => document.querySelector('#profile-name')?.textContent?.includes('遅い読込'));
+  await releaseSave();
+  // Wait for the promise continuation, not an arbitrary sleep.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+  assert.equal(await page.locator('#profile-title').inputValue(), '遅い読込');
+  assert.ok((await page.locator('#save-info').innerText()).includes('未変更・端末未保存'));
+  await page.locator('#save-local').click();
+  await page.waitForFunction(() => document.querySelector('#save-info')?.textContent?.includes('ブラウザに保存済'));
+  await page.reload({waitUntil: 'domcontentloaded'});
+  await page.waitForFunction(() => document.querySelector('#rust-status')?.textContent === 'Rust稼働中');
+  assert.ok((await page.locator('#profile-name').innerText()).includes('遅い読込'));
+  console.log('S-R4 delayed read/reset/save cannot replace newer editor state PASS');
+
   if (errors.length) throw new Error('browser pageerror: ' + errors.join('; '));
 
   await page.screenshot({path: join(process.env.RUNNER_TEMP || '.', 'gesture-ime-mobile-smoke.png'), fullPage: true});
