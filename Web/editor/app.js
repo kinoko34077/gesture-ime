@@ -11,6 +11,7 @@ const STAGE_DIRECTIONS = [
 const MAX_LOCAL_FILE_BYTES = 2_000_000;
 const MAX_POINTER_EVENTS = 120;
 const MAX_TEST_CHARACTERS = 2000;
+let profileLoadGeneration = 0;
 
 // Browser-only display of actions dispatched by the canonical Rust BoardSession.
 // It is never Profile input or proof of OS keyboard effects.
@@ -548,6 +549,21 @@ function editorSnapshot() {
   return result.snapshot;
 }
 
+// A delayed read must not replace a newer Profile or discard later edits.
+function beginProfileLoad() {
+  return {generation: ++profileLoadGeneration, editor: state.editor,
+    revision: state.editor ? editorSnapshot().revision : null};
+}
+function canCommitProfileLoad(request) {
+  if (request.generation !== profileLoadGeneration) return false;
+  if (request.editor !== state.editor
+      || (state.editor && request.revision !== editorSnapshot().revision)) {
+    status('読み込み中に編集状態が変わったため、現在のProfileを保持しました。', true);
+    return false;
+  }
+  return true;
+}
+
 function hasUnsavedEdits() {
   if (!state.editor) return false;
   const comparison = state.savedJSON ?? state.baselineJSON;
@@ -639,6 +655,13 @@ function chooseBoard(layerId, boardId) {
   }
 }
 
+function renderSaveInfo(snapshot) {
+  $('save-info').textContent = state.savedJSON === snapshot.profileJSON
+    ? 'ブラウザに保存済 · iOS／Androidには未反映'
+    : state.savedJSON === null && state.baselineJSON === snapshot.profileJSON
+      ? '未変更・端末未保存 · iOS／Androidには未反映'
+      : '未保存の編集 · iOS／Androidには未反映';
+}
 function refreshEditor(snapshot, selectedId = state.selected?.id) {
   let inspected;
   try {
@@ -674,11 +697,7 @@ function refreshEditor(snapshot, selectedId = state.selected?.id) {
   $('redo-edit').disabled = !snapshot.canRedo;
   $('save-local').disabled = false;
   $('export-profile').disabled = false;
-  $('save-info').textContent = state.savedJSON === snapshot.profileJSON
-    ? 'ブラウザに保存済 · iOS／Androidには未反映'
-    : state.baselineJSON === snapshot.profileJSON
-      ? '未変更・端末未保存 · iOS／Androidには未反映'
-      : '未保存の編集 · iOS／Androidには未反映';
+  renderSaveInfo(snapshot);
   renderBoardPickers();
   renderBoard();
   setSelected(inspected.profile.entries.find(e => e.id === selectedId) || null);
@@ -708,6 +727,7 @@ function loadEditor(profileJSON, source, saved = false) {
   $('trace-state').textContent = 'キーを押すと結果が表示されます。';
   $('trace-actions').textContent = '—';
   refreshEditor(result.snapshot, null);
+  $('rust-status').textContent = 'Rust稼働中';
   status('共通Rust編集エンジンでProfileを読み込みました。');
 }
 
@@ -830,11 +850,17 @@ function updateMacroActions(update, label) {
 }
 
 async function saveCurrentDraft() {
+  const editor = state.editor;
   const snapshot = editorSnapshot();
   await writeDraft(snapshot.profileId, snapshot.profileJSON);
+  // The saved snapshot is real, but a completion is not a new editor command.
+  if (state.editor !== editor) return;
   state.savedJSON = snapshot.profileJSON;
-  refreshEditor(snapshot);
-  status('このブラウザに保存しました。実キーボードには未反映です。');
+  const current = editorSnapshot();
+  renderSaveInfo(current);
+  status(current.profileJSON === snapshot.profileJSON
+    ? 'このブラウザに保存しました。実キーボードには未反映です。'
+    : '保存開始時の内容を保存しました。以降の編集は未保存です。');
 }
 
 function renderBoard() {
@@ -993,27 +1019,34 @@ function finishPointer(event, cancel) {
   }
 }
 async function loadBuiltIn(preferSaved = true) {
-  const response = await fetch('./default-ja.json');
-  if (!response.ok) throw new Error('組み込みProfileの取得に失敗: ' + response.status);
-  const sample = await response.text();
-  let profile = sample;
-  let saved = false;
-  if (preferSaved) {
-    try {
-      const result = JSON.parse(state.core.inspect_profile(sample));
-      if (!result.ok) throw new Error(result.error);
-      const local = await readDraft(result.profile.id);
-      if (local) {
-        const check = JSON.parse(state.core.inspect_profile(local));
-        if (!check.ok) throw new Error('保存Profileが無効です: ' + check.error);
-        profile = local;
-        saved = true;
+  const request = beginProfileLoad();
+  try {
+    const response = await fetch('./default-ja.json');
+    if (!response.ok) throw new Error('組み込みProfileの取得に失敗: ' + response.status);
+    const sample = await response.text();
+    let profile = sample;
+    let saved = false;
+    if (preferSaved) {
+      try {
+        const result = JSON.parse(state.core.inspect_profile(sample));
+        if (!result.ok) throw new Error(result.error);
+        const local = await readDraft(result.profile.id);
+        if (local) {
+          const check = JSON.parse(state.core.inspect_profile(local));
+          if (!check.ok) throw new Error('保存Profileが無効です: ' + check.error);
+          profile = local;
+          saved = true;
+        }
+      } catch (error) {
+        if (request.generation !== profileLoadGeneration) return;
+        status('ブラウザ保存を読めません。組み込みProfileで起動します: ' + String(error), true);
       }
-    } catch (error) {
-      status('ブラウザ保存を読めません。組み込みProfileで起動します: ' + String(error), true);
     }
+    if (!canCommitProfileLoad(request)) return;
+    loadEditor(profile, saved ? 'この端末の保存データ' : '公開サンプル', saved);
+  } catch (error) {
+    if (request.generation === profileLoadGeneration) throw error;
   }
-  loadEditor(profile, saved ? 'この端末の保存データ' : '公開サンプル', saved);
 }
 function exportProfile() {
   if (!state.profileJSON) return;
@@ -1030,9 +1063,7 @@ async function boot() {
     state.core = await import('./wasm/gesture_ime_core_web.js');
     await state.core.default(new URL('./wasm/gesture_ime_core_web_bg.wasm', import.meta.url));
     await loadBuiltIn();
-    // Do not signal ready until the validated Profile and saved local draft
-    // have actually hydrated. Wasm initialization alone is not UI readiness.
-    $('rust-status').textContent = 'Rust稼働中';
+    // Successful loadEditor alone signals validated editor readiness.
   } catch (error) {
     $('rust-status').textContent = '初期化失敗';
     status('Rustモジュールを読み込めません: ' + String(error?.message || error), true);
@@ -1050,13 +1081,17 @@ $('hold-remove-insert').addEventListener('click', () => applyHoldInsertText(true
 $('profile-file').addEventListener('change', async event => {
   const file = event.target.files?.[0];
   if (!file) return;
+  let request;
   try {
     if (file.size > MAX_LOCAL_FILE_BYTES) throw new Error('2 MBを超えるファイルは扱えません');
     if (!state.core) throw new Error('Rustを初期化できていません');
     if (hasUnsavedEdits() && !window.confirm('未保存の編集を破棄して別のProfileを開きますか？')) return;
-    loadEditor(await file.text(), '端末内から読込');
+    request = beginProfileLoad();
+    const profileJSON = await file.text();
+    if (canCommitProfileLoad(request)) loadEditor(profileJSON, '端末内から読込');
   } catch (error) {
-    status('Profileが無効です: ' + String(error?.message || error), true);
+    if (!request || request.generation === profileLoadGeneration)
+      status('Profileが無効です: ' + String(error?.message || error), true);
   } finally {
     event.target.value = '';
   }
