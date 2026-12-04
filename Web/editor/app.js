@@ -1059,6 +1059,9 @@ function exportProfile() {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 async function boot() {
+  // No validated editor exists yet; do not race the initial hydration.
+  $('profile-file').disabled = true;
+  $('reset-profile').disabled = true;
   try {
     state.core = await import('./wasm/gesture_ime_core_web.js');
     await state.core.default(new URL('./wasm/gesture_ime_core_web_bg.wasm', import.meta.url));
@@ -1067,6 +1070,10 @@ async function boot() {
   } catch (error) {
     $('rust-status').textContent = '初期化失敗';
     status('Rustモジュールを読み込めません: ' + String(error?.message || error), true);
+  } finally {
+    // Recovery via local file/reset remains available after initialization failure.
+    $('profile-file').disabled = false;
+    $('reset-profile').disabled = false;
   }
 }
 $('stage-grid').addEventListener('click', event => {
