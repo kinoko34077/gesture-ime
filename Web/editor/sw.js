@@ -1,7 +1,7 @@
 // Only public, versioned static assets are cached; imported user JSON never hits fetch.
 const CACHE = 'gesture-ime-preview-__BUILD_SHA__';
 const ASSETS = ['./', './index.html', './app.js', './host-browser.js', './style.css',
-  './manifest.webmanifest', './icon.svg', './default-ja.json',
+  './manifest.webmanifest', './icon.svg', './apple-touch-icon.png', './icon-192.png', './icon-512.png', './default-ja.json',
   './wasm/gesture_ime_core_web.js', './wasm/gesture_ime_core_web_bg.wasm'];
 const PUBLIC_ASSETS = new Set(ASSETS.map(path => new URL(path, self.location.href).href));
 self.addEventListener('install', event => {

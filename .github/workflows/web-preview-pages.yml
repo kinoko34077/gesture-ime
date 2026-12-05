@@ -66,6 +66,17 @@ jobs:
           assert.ok(js.includes('state.core.trace_profile('));
           assert.ok(js.includes('state.core.inspect_profile('));
           assert.equal(manifest.start_url,'./');
+          assert.equal(manifest.scope,'./');
+          assert.deepEqual([...html.matchAll(/<meta property="og:image" content="([^"]+)">/g)].map(m=>m[1]),['https://kinoko34077.github.io/gesture-ime/icon-512.png']);
+          assert.ok(html.includes('<link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">'));
+          for (const [name,size] of [['apple-touch-icon.png',180],['icon-192.png',192],['icon-512.png',512]]) {
+            const b=readFileSync('site/'+name);
+            assert.equal(b.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+            assert.equal(b.readUInt32BE(16),size); assert.equal(b.readUInt32BE(20),size);
+            assert.ok(readFileSync('site/sw.js','utf8').includes("'./"+name+"'"));
+          }
+          for (const size of [192,512]) assert.ok(manifest.icons.some(i=>i.src==='./icon-'+size+'.png'&&i.sizes===size+'x'+size&&i.type==='image/png'));
+          assert.ok(manifest.icons.some(i=>i.src==='./icon.svg'&&i.purpose==='maskable'));
           const sample = JSON.parse(readFileSync('site/default-ja.json','utf8'));
           assert.equal(sample.schema,'gesture-ime.profile.v3');
           console.log('Web preview assets / schema / module references PASS');

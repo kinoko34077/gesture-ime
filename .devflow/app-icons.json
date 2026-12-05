@@ -1,0 +1,13 @@
+{
+  "publicBaseUrl": "https://kinoko34077.github.io/gesture-ime/",
+  "apps": [
+    {
+      "entry": "index.html",
+      "svg": "icon.svg",
+      "touch": "apple-touch-icon.png",
+      "png192": "icon-192.png",
+      "png512": "icon-512.png",
+      "manifest": "manifest.webmanifest"
+    }
+  ]
+}
