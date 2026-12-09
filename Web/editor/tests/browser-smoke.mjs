@@ -763,6 +763,62 @@ try {
   assert.ok((await page.locator('#profile-name').innerText()).includes('遅い読込'));
   console.log('S-R4 delayed read/reset/save cannot replace newer editor state PASS');
 
+  // #275: canonical Wasm and overlapping real touch contacts.
+  const loggerContext = await browser.newContext({
+    viewport:{width:390,height:844},isMobile:true,hasTouch:true,acceptDownloads:true,serviceWorkers:'block'
+  });
+  try {
+    const logger = await loggerContext.newPage();
+    logger.on('pageerror', error => errors.push(String(error)));
+    // Deterministic local conversion fixture; not proof of upstream availability.
+    await logger.route('https://raw.githubusercontent.com/skk-dev/dict/**', route => route.fulfill({
+      status:200,contentType:'text/plain; charset=utf-8',headers:{'access-control-allow-origin':'*'},
+      body:';; okuri-nasi entries.\nあい /愛/藍/\nか /蚊/\n'
+    }));
+    await logger.goto('http://127.0.0.1:8765/flick-log.html');
+    await logger.waitForFunction(()=>document.querySelector('#status')?.textContent.includes('入力可能'));
+    await logger.waitForFunction(()=>document.querySelector('#dictionary-status')?.textContent.includes('2 語'));
+    const key = id => logger.locator('[data-entry-id="'+id+'"]');
+    const output = () => logger.locator('#output').innerText();
+    await key('kana.a').tap();
+    assert.equal(await output(),'あ');
+    const a = await key('kana.a').boundingBox();
+    const cdp=await loggerContext.newCDPSession(logger);
+    const pt=(box,id,dx=0,dy=0)=>({x:box.x+box.width/2+dx,y:box.y+box.height/2+dy,id});
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(a,1)]});
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(a,1,-a.width*.8)]});
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    await logger.waitForFunction(()=>document.querySelector('#reading')?.textContent==='あい');
+    await logger.locator('[data-candidate="愛"]').click();
+    assert.equal(await output(),'愛');
+    const ka=await key('kana.ka').boundingBox(), sa=await key('kana.sa').boundingBox();
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(ka,2)]});
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(ka,2),pt(sa,3)]});
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    await logger.waitForFunction(()=>document.querySelector('#reading')?.textContent.length===2);
+    const beforeTransform=await logger.locator('#reading').innerText();
+    await key('kana.transform').tap();
+    assert.equal((await logger.locator('#reading').innerText()).slice(0,1),beforeTransform.slice(0,1));
+    assert.notEqual(await logger.locator('#reading').innerText(),beforeTransform);
+    await key('edit.delete').tap();
+    assert.equal(await output(),'愛'+beforeTransform.slice(0,1));
+    await key('text.enter').tap();
+    assert.equal(await logger.locator('#committed').innerText(),'愛'+beforeTransform.slice(0,1));
+    assert.equal(await logger.locator('#reading').innerText(),'');
+    const downloadPromise=logger.waitForEvent('download');
+    await logger.locator('#export').click();
+    const download=await downloadPromise;
+    const data=JSON.parse(await (await import('node:fs/promises')).readFile(await download.path(),'utf8'));
+    assert.equal(data.schema,'gesture-ime.flick-log.v1');
+    assert.equal(data.dropped,0);
+    assert.ok(data.records.some(r=>r.kind==='down'&&r.otherContacts.length>0),'second simultaneous contact must be recorded');
+    assert.ok(data.records.some(r=>r.kind==='move'&&Number.isFinite(r.point.eventMs)));
+    assert.ok(data.records.some(r=>r.kind==='result'&&r.actions.some(a=>a.actionID==='text.insert')));
+    assert.ok(data.records.some(r=>r.kind==='candidate'&&r.selected.text==='愛'));
+    assert.equal(data.final.committed,'愛'+beforeTransform.slice(0,1));
+    console.log('#275 flick logger: Wasm cardinal/tap, two-contact overlap, dictionary selection, correction, JSON download PASS');
+  } finally { await loggerContext.close(); }
+
   if (errors.length) throw new Error('browser pageerror: ' + errors.join('; '));
 
   await page.screenshot({path: join(process.env.RUNNER_TEMP || '.', 'gesture-ime-mobile-smoke.png'), fullPage: true});
