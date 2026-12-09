@@ -2,10 +2,11 @@
 const $ = id => document.getElementById(id);
 const board = $('board');
 const MAX_POINTS = 100000;
-const DICT_URL = 'https://raw.githubusercontent.com/skk-dev/dict/0a164e6b990c5eb5b59eb7d8789f08865dc2f644/SKK-JISYO.L';
+import {MozcConverter, MOZC_SOURCE} from './mozc-converter.js';
 const active = new Map();
 let core, source, profile, surface, layers, layer, pendingLayer, layerStack = [], cols, rows;
-let committed = '', reading = '', records = [], dropped = 0, contacts = 0, seq = 0, sessionStart = performance.now(), startISO = new Date().toISOString(), dict = new Map(), dictSource = null, dictGeneration = 0;
+let committed = '', reading = '', records = [], dropped = 0, contacts = 0, seq = 0, sessionStart = performance.now(), startISO = new Date().toISOString(), dictSource = null;
+let conversion = null, candidateReading = '', converted = [], requestedReading = null, conversionTimer = null, conversionBusy = false, conversionGeneration = 0;
 const now = () => performance.now() - sessionStart;
 function stamp(e) {
   const t = e.timeStamp > 1e12 ? e.timeStamp - performance.timeOrigin : e.timeStamp;
@@ -28,58 +29,58 @@ function geometry() {
     visualWidth:window.visualViewport?.width,visualHeight:window.visualViewport?.height},
     keys:[...board.querySelectorAll('[data-entry-id]')].map(k=>({id:k.dataset.entryId,...rect(k)}))};
 }
-function parseDictionary(buffer) {
-  let text;
-  try { text = new TextDecoder('utf-8',{fatal:true}).decode(buffer); }
-  catch { text = new TextDecoder('euc-jp').decode(buffer); }
-  const map = new Map();
-  for (const line of text.split(/\r?\n/)) {
-    if (line.startsWith(';')) continue;
-    const m = /^([ぁ-ゖー]+)\s+\/(.*)\/$/.exec(line);
-    if (!m) continue; // ordinary okuri-nasi words only; never evaluate SKK expressions
-    const words = m[2].split('/').map(x=>x.split(';')[0]).filter(x=>x && !x.startsWith('('));
-    if (words.length) map.set(m[1], [...new Set(words)].slice(0,32));
-  }
-  if (!map.size) throw Error('辞書に有効な語句がありません');
-  return map;
-}
-async function loadDictionary(file) {
-  const gen = ++dictGeneration;
-  try {
-    let bytes;
-    if(file) {
-      if(file.size>25_000_000) throw Error('辞書が25MBを超えています');
-      bytes=await file.arrayBuffer();
-    } else {
-      const response=await fetch(DICT_URL,{credentials:'omit',referrerPolicy:'no-referrer'});
-      if(!response.ok) throw Error('HTTP '+response.status);
-      bytes=await response.arrayBuffer();
-    }
-    const next=parseDictionary(bytes);
-    if(gen!==dictGeneration) return;
-    dict=next; dictSource=file?'local SKK file':DICT_URL;
-    $('dictionary-status').textContent='簡易かな漢字変換：'+dict.size.toLocaleString()+' 語';
-    record('dictionary-ready',{source:dictSource,entries:dict.size});
-    renderCandidates();
-  } catch(e) {
-    if(gen!==dictGeneration) return;
-    $('dictionary-status').textContent=(dict.size?'前の辞書を保持：':'漢字辞書未取得・かな入力は可能：')+String(e.message||e);
-  }
+function kanaCandidates() {
+  if (!reading) return [];
+  const katakana = reading.replace(/[ぁ-ゖ]/g,c=>String.fromCharCode(c.charCodeAt(0)+96));
+  return [...new Set([reading,katakana])].map(text=>({text,consume:reading.length,source:'kana'}));
 }
 function candidates() {
   if (!reading) return [];
-  const out = [], seen = new Set();
-  const add=(text,consume)=>{const key=JSON.stringify([text,consume]);if(!seen.has(key)){seen.add(key);out.push({text,consume});}};
-  const katakana = reading.replace(/[ぁ-ゖ]/g,c=>String.fromCharCode(c.charCodeAt(0)+96));
-  const exact=dict.get(reading)||[];
-  exact.slice(0,10).forEach(x=>add(x,reading.length));
-  // Prefix selection keeps unconverted suffix; no claim of native phrase prediction.
-  for(let n=Math.min(reading.length-1,32);n>=2&&out.length<12;n--){
-    const hits=dict.get(reading.slice(0,n));
-    if(hits) hits.slice(0,3).forEach(x=>add(x,n));
+  const seen = new Set();
+  return [...(candidateReading===reading?converted:[]),...kanaCandidates()].filter(c=>{
+    const key=JSON.stringify([c.text,c.consume]);if(seen.has(key))return false;seen.add(key);return true;
+  });
+}
+function scheduleConversion() {
+  if (!conversion?.ready || requestedReading===reading) return;
+  requestedReading=reading;
+  const generation=++conversionGeneration;
+  candidateReading='';converted=[];
+  clearTimeout(conversionTimer);
+  if(!reading) return;
+  conversionTimer=setTimeout(()=>requestConversion(generation),55);
+}
+async function requestConversion(generation) {
+  if(generation!==conversionGeneration||!reading||conversionBusy||!conversion?.ready)return;
+  conversionBusy=true;
+  const input=reading, start=now();
+  try {
+    const result=await conversion.convert(input);
+    if(generation!==conversionGeneration||reading!==input)return;
+    converted=result;candidateReading=input;
+    record('candidates-presented',{reading:input,candidates:candidates(),elapsedMs:now()-start,engine:dictSource});
+    renderCandidates();
+  } catch(e) {
+    if(generation===conversionGeneration)$('dictionary-status').textContent='Mozc変換エラー：'+String(e.message||e);
+  } finally {
+    conversionBusy=false;
+    if(generation!==conversionGeneration&&reading&&conversion?.ready)requestConversion(conversionGeneration);
   }
-  add(reading,reading.length); if(katakana!==reading)add(katakana,reading.length);
-  return out;
+}
+async function loadConversion() {
+  try {
+    conversion=new MozcConverter(progress=>{
+      $('dictionary-status').textContent='Mozc辞書を読込中… '+(progress.total?Math.round(progress.loaded/progress.total*100)+'%':Math.round(progress.loaded/1000000)+' MB');
+    });
+    await conversion.init();
+    dictSource=MOZC_SOURCE;
+    $('dictionary-status').textContent='Mozc変換 使用可能';
+    record('dictionary-ready',{source:dictSource});
+    requestedReading=null;scheduleConversion();renderCandidates();
+  } catch(e) {
+    $('dictionary-status').textContent='Mozcを起動できません。かな入力のみ：'+String(e.message||e);
+    record('dictionary-error',{message:String(e.message||e)});
+  }
 }
 function renderCandidates(){
   const region=$('candidates');region.replaceChildren();
@@ -93,7 +94,7 @@ function renderCandidates(){
 function render(){
   $('committed').textContent=committed;$('reading').textContent=reading;
   $('output').scrollTop=$('output').scrollHeight;
-  renderCandidates();
+  scheduleConversion();renderCandidates();
   $('counts').textContent=contacts+' 接触 · '+records.length+' イベント'+(dropped?' · 上限超過 '+dropped+' 件未記録':'');
   $('export').disabled=!core;
 }
@@ -107,7 +108,7 @@ function commitKana(){committed+=reading;reading='';}
 function insertText(t){
   for(const ch of t){
     if(/[ぁ-ゖー]/.test(ch))reading+=ch;
-    else if(ch===' '&&reading){const first=candidates()[0];if(first){committed+=first.text;reading=reading.slice(first.consume);}}
+    else if(ch===' '&&reading){const first=candidateReading===reading?converted[0]:null;if(first){record('candidate',{before:{committed,reading},selected:first,method:'space'});committed+=first.text;reading=reading.slice(first.consume);}else if(!conversion?.ready){commitKana();}else {requestedReading=null;scheduleConversion();}}
     else if(ch==='\n'&&reading)commitKana();
     else {commitKana();committed+=ch;}
   }
@@ -208,24 +209,28 @@ window.addEventListener('pointercancel',e=>finish(e,true),{passive:false});
 document.addEventListener('pointerdown',e=>{if(e.target.closest('#candidates button'))record('candidate-down',{point:point(e),label:e.target.textContent});},true);
 document.addEventListener('pointerup',e=>{if(e.target.closest('#candidates button'))record('candidate-up',{point:point(e),label:e.target.textContent});},true);
 window.addEventListener('resize',()=>{if(core&&layer)record('layout',{layer,geometry:geometry()});});
-$('dict-file').addEventListener('change',e=>{if(e.target.files[0])loadDictionary(e.target.files[0]);});
 $('export').addEventListener('click',()=>{
   record('export',{activeContacts:[...active.values()].map(x=>x.id)});
-  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,dictionarySource:dictSource,contacts,dropped,records,final:{committed,reading}};
+  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'standard-small-kana-right-v2',dictionarySource:dictSource,contacts,dropped,records,final:{committed,reading}};
   const url=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='flick-log-'+startISO.replace(/[:.]/g,'-')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 });
 $('reset').addEventListener('click',()=>{
   if(active.size||!confirm('入力と未保存のログを消して、新しい計測を始めますか？'))return;
-  committed='';reading='';records=[];contacts=0;dropped=0;seq=0;sessionStart=performance.now();startISO=new Date().toISOString();layerStack=[];pendingLayer=null;showLayer('layer.ja');render();
+  committed='';reading='';requestedReading=null;candidateReading='';converted=[];conversionGeneration++;clearTimeout(conversionTimer);records=[];contacts=0;dropped=0;seq=0;sessionStart=performance.now();startISO=new Date().toISOString();layerStack=[];pendingLayer=null;showLayer('layer.ja');render();
 });
 async function boot(){
   try{
     core=await import('./wasm/gesture_ime_core_web.js');await core.default(new URL('./wasm/gesture_ime_core_web_bg.wasm',import.meta.url));
-    const res=await fetch('./default-ja.json');if(!res.ok)throw Error('Profile '+res.status);source=await res.text();profile=JSON.parse(source);
+    const res=await fetch('./default-ja.json');if(!res.ok)throw Error('Profile '+res.status);profile=JSON.parse(await res.text());
+    // Only the experiment uses the standard bottom-row positions; the editor/native Profile stays unchanged.
+    const root=profile.boards.find(b=>b.id==='board.ja.root');
+    const small=root.entries.find(e=>e.id==='kana.transform'), emoji=root.entries.find(e=>e.id==='utility.open');
+    if(!small||!emoji)throw Error('かな盤面の小書き・絵文字キーがありません');
+    [small.rect,emoji.rect]=[emoji.rect,small.rect];source=JSON.stringify(profile);
     const result=JSON.parse(core.inspect_profile(source));if(!result.ok)throw Error(result.error);layers=result.profile.layers;
     showLayer(result.profile.initialLayerId);$('status').textContent='入力可能 · 通常フリック計測';$('reset').disabled=false;render();
-    loadDictionary();
+    loadConversion();
   }catch(e){$('status').textContent='初期化失敗：'+String(e.message||e);core=null;}
 }
 boot();
