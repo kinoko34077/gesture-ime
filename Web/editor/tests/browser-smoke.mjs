@@ -835,9 +835,13 @@ try {
     assert.equal(data.final.committed,prefix+'食べました今日は');
     assert.ok(data.dictionarySource.includes('Mozc'));
     assert.ok(data.records.some(r=>r.kind==='candidates-presented'&&r.reading==='たべました'&&r.candidates.some(c=>c.text==='食べました'&&c.source==='mozc')));
-    // #279: stable bottom keyboard, candidate cycle, text insertion and live Stage hints.
+    // #279: stable reference geometry, candidate cycle, text insertion and live Stage hints.
     const box=await logger.locator('#board').boundingBox();
-    assert.ok(box.y+box.height>820,'keyboard must sit near viewport bottom');
+    assert.ok(Math.abs(box.height-390*375/710)<3,'screenshot reference board height');
+    assert.ok(Math.abs(844-box.y-box.height-390*143/710)<3,'screenshot reference bottom clearance');
+    const kanaBox=await key('kana.a').boundingBox();
+    assert.ok(Math.abs(kanaBox.width-390*132/710)<3,'reference key width');
+    assert.ok(Math.abs(kanaBox.height-390*88/710)<3,'reference key height');
     await key('kana.a').tap();await flick('kana.a',-1,0);
     await logger.locator('[data-candidate="愛"]').first().waitFor({timeout:20000});
     const first=await logger.locator('#candidates button').first().getAttribute('data-candidate');
@@ -875,7 +879,80 @@ try {
     await logger.locator('.flick-hint[data-board-id="board.symbols.sym.arrow.stage2"]').waitFor({timeout:5000});
     await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
     assert.equal(await logger.locator('.flick-hint').count(),0);
-    console.log('#279 flick logger: bottom layout, candidate cycle, cursor insertion/reconversion, punctuation, numeric legends, second-stage hints PASS');
+    // Return to kana from symbol layer; prove physical 25px threshold,
+    // short movement tap, 45-degree boundary, spacing hit area and fast-tap hint.
+    await key('mode.hira').tap();
+    await logger.locator('#cursor-right').click();
+    const gesturePx=async(id,dx,dy)=>{
+      const b=await key(id).boundingBox();
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(b,12)]});
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(b,12,dx,dy)]});
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    };
+    await gesturePx('kana.na',0,-17);
+    assert.equal(await logger.locator('#reading').innerText(),'な');
+    await gesturePx('kana.na',0,-32);
+    assert.equal(await logger.locator('#reading').innerText(),'なぬ');
+    await gesturePx('kana.a',-31,20);
+    await gesturePx('kana.a',-20,31);
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいお');
+    // Gap between adjacent physical keys is a touch target.
+    const ab=await key('kana.a').boundingBox(),kb=await key('kana.ka').boundingBox();
+    const gap={x:ab.x+ab.width+(kb.x-ab.x-ab.width)*.25,y:ab.y+ab.height/2,id:13};
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[gap]});
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおあ');
+    // Chromium may expand the native touch target into gaps and report a
+    // snapped coordinate. Independently exercise our own board fallback
+    // with an unadjusted coordinate in the same physical gap.
+    await logger.evaluate(({x,y})=>{
+      const board=document.querySelector('#board');
+      const args={bubbles:true,cancelable:true,pointerId:98,pointerType:'touch',button:0,clientX:x,clientY:y};
+      board.dispatchEvent(new PointerEvent('pointerdown',args));board.dispatchEvent(new PointerEvent('pointerup',args));
+    },gap);
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおああ');
+    // Pending conversion leaves previous nodes mounted and rejects obsolete taps.
+    await logger.waitForFunction(()=>document.querySelector('#candidates')?.getAttribute('aria-busy')==='false');
+    // Synchronously force a new kana before the asynchronous worker result
+    // so the pending-frame invariant is deterministic.
+    const pendingFrame=await logger.evaluate(()=>{
+      const old=document.querySelector('#candidates button'),b=document.querySelector('[data-entry-id="kana.a"]');
+      const r=b.getBoundingClientRect(),args={bubbles:true,cancelable:true,pointerId:99,pointerType:'touch',button:0,clientX:r.x+r.width/2,clientY:r.y+r.height/2};
+      b.dispatchEvent(new PointerEvent('pointerdown',args));b.dispatchEvent(new PointerEvent('pointerup',args));
+      const sameNode=old===document.querySelector('#candidates button'),busy=document.querySelector('#candidates').getAttribute('aria-busy');
+      old.click();
+      return {sameNode,busy,reading:document.querySelector('#reading').textContent,hints:document.querySelectorAll('.flick-hint').length};
+    });
+    assert.deepEqual(pendingFrame,{sameNode:true,busy:'true',reading:'なぬいおあああ',hints:0});
+    await logger.waitForFunction(()=>document.querySelector('#candidates')?.getAttribute('aria-busy')==='false');
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおあああ');
+    // On hold, the same hint cell DOM identity survives a retarget.
+    const hb=await key('kana.a').boundingBox();
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(hb,14)]});
+    await logger.locator('.flick-hint:not([hidden])').waitFor({timeout:5000});
+    await logger.evaluate(()=>{window.__hintCell=document.querySelector('.flick-hint .hint-cell');});
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(hb,14,-32,0)]});
+    await logger.waitForFunction(()=>document.querySelector('.hint-active')?.dataset.entryId==='kana.a.w');
+    assert.equal(await logger.evaluate(()=>window.__hintCell===document.querySelector('.flick-hint .hint-cell')),true);
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+    assert.equal(await logger.locator('.flick-hint').count(),0);
+    // Actual calibrated threshold is independent of key height.
+    await logger.evaluate(()=>{const r=document.getElementById('flick-threshold');r.value='30';r.dispatchEvent(new Event('change'));});
+    await gesturePx('kana.na',0,-29);
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおあああな');
+    await gesturePx('kana.na',0,-35);
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおあああなぬ');
+    const calibrationDownload=logger.waitForEvent('download');
+    await logger.locator('#export').click();
+    const calibrationData=JSON.parse(await (await import('node:fs/promises')).readFile(await (await calibrationDownload).path(),'utf8'));
+    assert.equal(calibrationData.layoutVariant,'simeji-reference-v4');
+    assert.equal(calibrationData.calibration.thresholdPx,30);
+    assert.equal(calibrationData.dropped,0);
+    assert.ok(calibrationData.records.some(r=>r.kind==='candidate-stale-rejected'));
+    assert.ok(calibrationData.records.some(r=>r.kind==='down'&&r.hitSource==='gap'));
+    assert.ok(calibrationData.records.some(r=>r.kind==='down'&&r.thresholdPx===25&&r.replayCell.width===62.5&&r.replayCell.height===62.5&&r.logicalCell.width===2*r.gridAtom.width&&r.logicalCell.height===2*r.gridAtom.height));
+    await logger.screenshot({path:join(process.env.RUNNER_TEMP||'.','gesture-ime-flick-reference.png'),fullPage:true});
+    console.log('#279 flick logger: reference geometry, adjustable physical threshold, cardinal boundary, gap hit, stable hint/candidate identity, stale rejection, candidate cycle, cursor/reconversion, punctuation, numeric legends, second-stage hints PASS');
     console.log('#275 flick logger: Wasm cardinal/tap, two-contact overlap, dictionary selection, correction, JSON download PASS');
   } finally { await loggerContext.close(); }
 
