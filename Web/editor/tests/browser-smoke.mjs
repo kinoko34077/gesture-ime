@@ -904,8 +904,17 @@ try {
     assert.equal(await logger.locator('#reading').innerText(),'なぬいおあ');
     // Pending conversion leaves previous nodes mounted and rejects obsolete taps.
     await logger.waitForFunction(()=>document.querySelector('#candidates')?.getAttribute('aria-busy')==='false');
-    await logger.evaluate(()=>{window.__oldCandidate=document.querySelector('#candidates button');});
-    await key('kana.a').tap();
+    // Synchronously force a new kana before the asynchronous worker result
+    // so the pending-frame invariant is deterministic.
+    const pendingFrame=await logger.evaluate(()=>{
+      const old=document.querySelector('#candidates button'),b=document.querySelector('[data-entry-id="kana.a"]');
+      const r=b.getBoundingClientRect(),args={bubbles:true,cancelable:true,pointerId:99,pointerType:'touch',button:0,clientX:r.x+r.width/2,clientY:r.y+r.height/2};
+      b.dispatchEvent(new PointerEvent('pointerdown',args));b.dispatchEvent(new PointerEvent('pointerup',args));
+      const sameNode=old===document.querySelector('#candidates button'),busy=document.querySelector('#candidates').getAttribute('aria-busy');
+      old.click();
+      return {sameNode,busy,reading:document.querySelector('#reading').textContent,hints:document.querySelectorAll('.flick-hint').length};
+    });
+    assert.deepEqual(pendingFrame,{sameNode:true,busy:'true',reading:'なぬいおああ',hints:0});
     await logger.waitForFunction(()=>document.querySelector('#candidates')?.getAttribute('aria-busy')==='false');
     assert.equal(await logger.locator('#reading').innerText(),'なぬいおああ');
     // On hold, the same hint cell DOM identity survives a retarget.
@@ -918,7 +927,23 @@ try {
     assert.equal(await logger.evaluate(()=>window.__hintCell===document.querySelector('.flick-hint .hint-cell')),true);
     await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
     assert.equal(await logger.locator('.flick-hint').count(),0);
-    console.log('#279 flick logger: reference geometry, physical threshold, cardinal boundary, gap hit, stable hint identity, candidate cycle, cursor/reconversion, punctuation, numeric legends, second-stage hints PASS');
+    // Actual calibrated threshold is independent of key height.
+    await logger.evaluate(()=>{const r=document.getElementById('flick-threshold');r.value='30';r.dispatchEvent(new Event('change'));});
+    await gesturePx('kana.na',0,-29);
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおああな');
+    await gesturePx('kana.na',0,-35);
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおああなぬ');
+    const calibrationDownload=logger.waitForEvent('download');
+    await logger.locator('#export').click();
+    const calibrationData=JSON.parse(await (await import('node:fs/promises')).readFile(await (await calibrationDownload).path(),'utf8'));
+    assert.equal(calibrationData.layoutVariant,'simeji-reference-v4');
+    assert.equal(calibrationData.calibration.thresholdPx,30);
+    assert.equal(calibrationData.dropped,0);
+    assert.ok(calibrationData.records.some(r=>r.kind==='candidate-stale-rejected'));
+    assert.ok(calibrationData.records.some(r=>r.kind==='down'&&r.hitSource==='gap'));
+    assert.ok(calibrationData.records.some(r=>r.kind==='down'&&r.thresholdPx===25&&r.replayCell.width===r.replayCell.height&&r.logicalCell.width!==r.logicalCell.height));
+    await logger.screenshot({path:join(process.env.RUNNER_TEMP||'.','gesture-ime-flick-reference.png'),fullPage:true});
+    console.log('#279 flick logger: reference geometry, adjustable physical threshold, cardinal boundary, gap hit, stable hint/candidate identity, stale rejection, candidate cycle, cursor/reconversion, punctuation, numeric legends, second-stage hints PASS');
     console.log('#275 flick logger: Wasm cardinal/tap, two-contact overlap, dictionary selection, correction, JSON download PASS');
   } finally { await loggerContext.close(); }
 

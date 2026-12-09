@@ -166,6 +166,7 @@ function renderCandidates(){
   const pending=!!reading&&!!conversion?.ready&&candidateReading!==reading;
   region.setAttribute('aria-busy',String(pending));
   if(pending){
+    candidateSignature='';
     for(const node of region.querySelectorAll('.candidate-selected')){node.classList.remove('candidate-selected');node.setAttribute('aria-pressed','false');}
     return;
   }
@@ -335,7 +336,7 @@ function previewContact(a,advance=false){
     const s=inspectSurface(a.layer,last.boardId),rootId=layers.find(l=>l.id===a.layer)?.rootBoardId;
     if(s.boardId===rootId){if(a.popup)a.popup.hidden=true;a.hintBoard=null;return;}
     // Ordinary fast taps do not need a full popup. Stage 2 is immediate.
-    if(!a.popup&&last.stageDepth<2&&now()-a.start.eventMs<HINT_DELAY_MS)return;
+    if(!a.popup&&last.stageDepth<2&&!advance&&now()-a.start.eventMs<HINT_DELAY_MS)return;
     if(!a.popup){
       a.popup=document.createElement('div');a.popup.className='flick-hint';a.popup.setAttribute('aria-hidden','true');a.popup.dataset.contactId=a.id;document.body.append(a.popup);
     }
