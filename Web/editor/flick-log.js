@@ -372,16 +372,19 @@ function down(e,b,entry,hitSource='key'){
   e.preventDefault();const p=point(e),box=rect(board),key=rect(b);
   // Logical Profile cell pitch, not the width of a two-cell physical key.
   const css=getComputedStyle(board),colPitch=parseFloat(css.gridTemplateColumns)+parseFloat(css.columnGap),rowPitch=parseFloat(css.gridTemplateRows)+parseFloat(css.rowGap);
-  const logicalCell={width:colPitch||box.width/cols,height:rowPitch||box.height/rows};
-  // All ten normal Kana keys have four cardinal targets at radius 2 logical cells.
+  // Profile rect coordinates are half-cell atoms; canonical BoardCandidateV3
+  // divides authored centers by two. One logical cell is TWO grid pitches.
+  const gridAtom={width:colPitch||box.width/cols,height:rowPitch||box.height/rows};
+  const logicalCell={width:2*gridAtom.width,height:2*gridAtom.height};
+  // All ten normal Kana keys have four cardinal targets at radius 1 logical cell.
   // Supply a square reference cell to the SAME Rust classifier, so 45-degree
   // boundaries are physical rather than distorted by a short/wide key.
   // Keep eight-way, punctuation, utility and staged geometry unchanged.
   const ordinary=layer==='layer.ja'&&/^kana\.(a|ka|sa|ta|na|ha|ma|ya|ra|wa)$/.test(entry.id);
-  const unit=calibration.thresholdPx/(2*profile.gesturePolicy.initialCellCommitDistance);
+  const unit=calibration.thresholdPx/profile.gesturePolicy.initialCellCommitDistance;
   const replayCell=ordinary?{width:unit,height:unit}:logicalCell;
   const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,key,start:p,last:p,lastReplay:0,events:[],cellWidth:replayCell.width,cellHeight:replayCell.height};
-  record('down',{contactId:a.id,entryId:entry.id,layer,point:p,otherContacts:[...active.values()].map(x=>x.id),board:box,key,logicalCell,replayCell,hitSource,thresholdPx:ordinary?calibration.thresholdPx:null});
+  record('down',{contactId:a.id,entryId:entry.id,layer,point:p,otherContacts:[...active.values()].map(x=>x.id),board:box,key,gridAtom,logicalCell,replayCell,hitSource,thresholdPx:ordinary?calibration.thresholdPx:null});
   active.set(e.pointerId,a);b.classList.add('pressed');
   try{b.setPointerCapture(e.pointerId);}catch{}
   a.initialHint=setTimeout(()=>previewContact(a,true),HINT_DELAY_MS);a.holdHint=setTimeout(()=>previewContact(a,true),330);

@@ -941,7 +941,7 @@ try {
     assert.equal(calibrationData.dropped,0);
     assert.ok(calibrationData.records.some(r=>r.kind==='candidate-stale-rejected'));
     assert.ok(calibrationData.records.some(r=>r.kind==='down'&&r.hitSource==='gap'));
-    assert.ok(calibrationData.records.some(r=>r.kind==='down'&&r.thresholdPx===25&&r.replayCell.width===r.replayCell.height&&r.logicalCell.width!==r.logicalCell.height));
+    assert.ok(calibrationData.records.some(r=>r.kind==='down'&&r.thresholdPx===25&&r.replayCell.width===62.5&&r.replayCell.height===62.5&&r.logicalCell.width===2*r.gridAtom.width&&r.logicalCell.height===2*r.gridAtom.height));
     await logger.screenshot({path:join(process.env.RUNNER_TEMP||'.','gesture-ime-flick-reference.png'),fullPage:true});
     console.log('#279 flick logger: reference geometry, adjustable physical threshold, cardinal boundary, gap hit, stable hint/candidate identity, stale rejection, candidate cycle, cursor/reconversion, punctuation, numeric legends, second-stage hints PASS');
     console.log('#275 flick logger: Wasm cardinal/tap, two-contact overlap, dictionary selection, correction, JSON download PASS');
