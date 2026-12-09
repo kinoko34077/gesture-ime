@@ -21,7 +21,7 @@ const stateSnapshot=()=>({committed,reading,caret,readingCaret,anchor,selectedCa
 const range=()=>anchor===null?[caret,caret]:[Math.min(anchor,caret),Math.max(anchor,caret)];
 const segmenter=typeof Intl.Segmenter==='function'?new Intl.Segmenter('ja',{granularity:'grapheme'}):null;
 function boundaries(s){return segmenter?[...segmenter.segment(s)].map(x=>x.index).concat(s.length):[0,...Array.from(s).reduce((a,c)=>{a.push((a.at(-1)||0)+c.length);return a;},[])];}
-const prev=(s,i)=>boundaries(s).findLast(x=>x<i)??0;
+const prev=(s,i)=>{const b=boundaries(s);for(let j=b.length-1;j>=0;j--)if(b[j]<i)return b[j];return 0;};
 const next=(s,i)=>boundaries(s).find(x=>x>i)??s.length;
 const snap=(s,i)=>boundaries(s).reduce((a,b)=>Math.abs(b-i)<Math.abs(a-i)?b:a,0);
 function clearSelection(){selection=-1;queuedCycles=0;}
@@ -212,7 +212,8 @@ function renderCandidates(){
 function render(){
   scheduleConversion();renderText();renderCandidates();
   $('counts').textContent=contacts+' 接触 · '+records.length+' イベント'+(dropped?' · 上限超過 '+dropped+' 件未記録':'');
-  $('export').disabled=!core;
+  $('export').disabled=!core||!!pendingConfirm;
+  $('reset').disabled=!core||!!pendingConfirm;
 }
 function commitCandidate(c,method){
   const before=stateSnapshot();
@@ -255,8 +256,8 @@ function finishPendingConfirm(outcome){
   clearTimeout(p.timer);pendingConfirm=null;
   const before=stateSnapshot();
   confirmKana();record('confirm-resolved',{outcome,before,after:stateSnapshot(),deferredBatches:p.actions.length});
-  for(const actions of p.actions){const before=stateSnapshot();const unsupported=applyActions(actions);record('deferred-actions',{actions,unsupported,before,after:stateSnapshot()});}
-  render();
+  for(const actions of p.actions){const before=stateSnapshot();const unsupported=applyActions(actions);record('deferred-actions',{actions,unsupported,before,after:stateSnapshot(),stillDeferred:!!pendingConfirm});}
+  flushLayer();render();
 }
 function insertText(t){
   for(const ch of t){
@@ -329,6 +330,7 @@ function applyActions(actions){
   }
   return unsupported;
 }
+function flushLayer(){if(!active.size&&!pendingConfirm&&pendingLayer){const next=pendingLayer;pendingLayer=null;showLayer(next);}}
 function inspectSurface(layerId,boardId){
   const key=layerId+'|'+boardId;
   if(!surfaces.has(key)){const parsed=JSON.parse(core.inspect_board(source,layerId,boardId));if(!parsed.ok)throw Error(parsed.error);surfaces.set(key,parsed.profile);}
@@ -457,7 +459,7 @@ function finish(e,cancel,reason=null){
     record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:last.candidateEntryId,actions,unsupported,replay:script,replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,before,after:stateSnapshot()});
     if(unsupported.length)$('status').textContent='未対応操作：'+unsupported.join('、');
     else $('status').textContent='入力可能 · 通常フリック計測';
-    if(!active.size&&pendingLayer){const next=pendingLayer;pendingLayer=null;showLayer(next);}
+    flushLayer();
   }catch(err){record('error',{contactId:a.id,message:String(err.message||err)});$('status').textContent='判定エラー：'+String(err.message||err);}
   render();
 }
@@ -495,7 +497,7 @@ function releaseCandidatePointer(e){
 }
 document.addEventListener('pointerup',releaseCandidatePointer,true);
 document.addEventListener('pointercancel',releaseCandidatePointer,true);
-function cancelAll(reason){for(const pointerId of [...active.keys()])finish({pointerId,preventDefault(){}},true,reason);candidatePointers.clear();if(candidateDirty){candidateDirty=false;renderCandidates();}}
+function cancelAll(reason){for(const pointerId of [...active.keys()])finish({pointerId,preventDefault(){}},true,reason);for(const [pointerId,token] of candidatePointers)record('candidate-cancel',{pointerId,label:token.label,reason});candidatePointers.clear();if(candidateDirty){candidateDirty=false;renderCandidates();}}
 window.addEventListener('blur',()=>cancelAll('window-blur'));
 window.addEventListener('pagehide',()=>cancelAll('pagehide'));
 document.addEventListener('visibilitychange',()=>{if(document.hidden)cancelAll('hidden');});
@@ -519,7 +521,7 @@ for(const [id,property] of [['key-height','heightScale'],['key-bottom','bottomSc
   });
 }
 $('export').addEventListener('click',()=>{
-  record('export',{activeContacts:[...active.values()].map(x=>x.id)});
+  record('export',{activeContacts:[...active.values()].map(x=>x.id),pendingConfirmation:!!pendingConfirm});
   const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',hostRevision:'integrity-audit-v1',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
   const url=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='flick-log-'+startISO.replace(/[:.]/g,'-')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);

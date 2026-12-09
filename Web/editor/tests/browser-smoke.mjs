@@ -954,6 +954,7 @@ try {
     // Audit: utility direct inserts are atomic and grapheme deletion never
     // leaves a variation selector or half of a visible emoji behind.
     await key('text.enter').tap();
+    await logger.locator('#cursor-right').click();
     const beforeUtility=await output();
     await key('utility.open').tap();
     await key('utility.phrase.0').tap();
@@ -963,6 +964,11 @@ try {
     assert.equal(await output(),beforeUtility+'ありがとう❤️');
     await key('utility.back').tap();await key('edit.delete').tap();
     assert.equal(await output(),beforeUtility+'ありがとう');
+    // Determine the engine's actual first candidate (not an assumed rank).
+    await key('kana.a').tap();await flick('kana.a',-1,0);
+    await logger.locator('[data-candidate="愛"]').first().waitFor({timeout:20000});
+    const bestAi=await logger.locator('#candidates button').first().getAttribute('data-candidate');
+    await key('edit.delete').tap();await key('edit.delete').tap();
     // Ordinary input following a queued convert+confirm must not erase the
     // conversion intent, even when the worker response has not arrived yet.
     await logger.evaluate(()=>{
@@ -974,7 +980,7 @@ try {
       tap('text.space',103);tap('text.enter',104);tap('kana.na',105);
     });
     await logger.waitForFunction(()=>document.querySelector('#reading')?.textContent==='な');
-    assert.ok((await output()).endsWith('愛な'));
+    assert.ok((await output()).endsWith(bestAi+'な'));
     // A lost window focus cancels outstanding touches and clears hints.
     const cancelBox=await key('kana.a').boundingBox();
     await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(cancelBox,15)]});
