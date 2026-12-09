@@ -5,7 +5,7 @@
 /* Keep keyboard against the safe bottom edge, independent of text length. */
 html,body{height:100%;overflow:hidden}main{height:100dvh;display:flex;flex-direction:column;min-height:0;padding:8px 10px max(8px,env(safe-area-inset-bottom));box-sizing:border-box}
 header,.tools,#status,#dictionary-status,#stats{flex:none}
-#output{flex:1;min-height:52px;height:auto;overflow:auto;touch-action:pan-y;user-select:text;-webkit-user-select:text}
+ #output{flex:1;min-height:0;height:auto;overflow:auto;touch-action:pan-y;user-select:text;-webkit-user-select:text}
 #editor-tools{display:flex;gap:5px;flex:none;margin:4px 0}
 #editor-tools button{flex:1;min-height:30px;font-size:12px}
 .selected-control,.candidate-selected{background:#bed5ff!important;color:#182c52!important;border-color:#4775c1!important}
@@ -37,7 +37,7 @@ main>header,main>#status,main>#output,main>#editor-tools,main>.tools,main>.measu
 .flick-hint[hidden]{display:none}.flick-hint{padding:4px}.hint-grid{gap:2px}.hint-cell{font-size:20px}
 .calibration{display:grid;gap:6px;margin:8px 0}.calibration label{display:grid;grid-template-columns:1fr 70px;align-items:center;gap:4px}.calibration input{grid-column:1/-1;width:100%}
 @media(prefers-color-scheme:dark){#keyboard-area{background:#1f1f1f}#board{background:transparent}.key{background:#363636;color:#fff}.key.utility{background:#252525}.key.pressed{background:#485a77}.guide{color:#969696}.sub-legend{color:#929292}#candidates button{color:#fff}}
-@media(max-height:520px){#board{height:var(--key-board-height,160px)}#keyboard-area{padding-bottom:max(var(--key-bottom,30px),env(safe-area-inset-bottom))}}
+@media(max-height:520px){#board{height:var(--key-board-height,160px)}#keyboard-area{padding-bottom:max(var(--key-bottom,30px),env(safe-area-inset-bottom))}main{overflow:auto}#output{min-height:36px}}
 </style></head><body><main><header><h1>フリック入力ログ</h1><a href="./">Studioへ戻る</a></header>
 <div id="status" role="status">共通Rustを読込中…</div><div id="output" role="textbox" aria-readonly="true" aria-label="入力結果"><span id="committed"></span><span id="reading"></span><span id="suffix"></span></div>
 <div id="editor-tools"><button id="cursor-left" aria-label="カーソルを左へ">←</button><button id="cursor-right" aria-label="カーソルを右へ">→</button><button id="select-range">選択</button><button id="reconvert" disabled>再変換</button></div>

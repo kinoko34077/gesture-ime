@@ -951,6 +951,44 @@ try {
     assert.ok(calibrationData.records.some(r=>r.kind==='candidate-stale-rejected'));
     assert.ok(calibrationData.records.some(r=>r.kind==='down'&&r.hitSource==='gap'));
     assert.ok(calibrationData.records.some(r=>r.kind==='down'&&r.thresholdPx===25&&r.replayCell.width===62.5&&r.replayCell.height===62.5&&r.logicalCell.width===2*r.gridAtom.width&&r.logicalCell.height===2*r.gridAtom.height));
+    // Audit: utility direct inserts are atomic and grapheme deletion never
+    // leaves a variation selector or half of a visible emoji behind.
+    await key('text.enter').tap();
+    await logger.locator('#cursor-right').click();
+    const beforeUtility=await output();
+    await key('utility.open').tap();
+    await key('utility.phrase.0').tap();
+    assert.equal(await output(),beforeUtility+'ありがとう');
+    assert.equal(await logger.locator('#reading').innerText(),'');
+    await key('utility.nav.emoji').tap();await key('utility.emoji.5').tap();
+    assert.equal(await output(),beforeUtility+'ありがとう❤️');
+    await key('utility.back').tap();await key('edit.delete').tap();
+    assert.equal(await output(),beforeUtility+'ありがとう');
+    // Determine the engine's actual first candidate (not an assumed rank).
+    await key('kana.a').tap();await flick('kana.a',-1,0);
+    await logger.locator('[data-candidate="愛"]').first().waitFor({timeout:20000});
+    const bestAi=await logger.locator('#candidates button').first().getAttribute('data-candidate');
+    await key('edit.delete').tap();await key('edit.delete').tap();
+    // Ordinary input following a queued convert+confirm must not erase the
+    // conversion intent, even when the worker response has not arrived yet.
+    await logger.evaluate(()=>{
+      function tap(id,pointerId){const b=document.querySelector('[data-entry-id="'+id+'"]'),r=b.getBoundingClientRect(),args={bubbles:true,cancelable:true,pointerId,pointerType:'touch',button:0,clientX:r.x+r.width/2,clientY:r.y+r.height/2};b.dispatchEvent(new PointerEvent('pointerdown',args));b.dispatchEvent(new PointerEvent('pointerup',args));}
+      tap('kana.a',101);
+      // い using actual canonical displacement
+      const b=document.querySelector('[data-entry-id="kana.a"]'),r=b.getBoundingClientRect(),args={bubbles:true,cancelable:true,pointerId:102,pointerType:'touch',button:0,clientX:r.x+r.width/2,clientY:r.y+r.height/2};
+      b.dispatchEvent(new PointerEvent('pointerdown',args));b.dispatchEvent(new PointerEvent('pointerup',{...args,clientX:args.clientX-45}));
+      tap('text.space',103);tap('text.enter',104);tap('kana.na',105);
+    });
+    await logger.waitForFunction(()=>document.querySelector('#reading')?.textContent==='な');
+    assert.ok((await output()).endsWith(bestAi+'な'));
+    // A lost window focus cancels outstanding touches and clears hints.
+    const cancelBox=await key('kana.a').boundingBox();
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(cancelBox,15)]});
+    await logger.evaluate(()=>window.dispatchEvent(new Event('blur')));
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    assert.equal(await logger.locator('.key.pressed,.flick-hint').count(),0);
+    assert.equal(await logger.locator('#reading').innerText(),'な');
+    console.log('#279 host integrity: direct insert, grapheme delete, queued confirm/order, focus cancellation PASS');
     await logger.screenshot({path:join(process.env.RUNNER_TEMP||'.','gesture-ime-flick-reference.png'),fullPage:true});
     console.log('#279 flick logger: reference geometry, adjustable physical threshold, cardinal boundary, gap hit, stable hint/candidate identity, stale rejection, candidate cycle, cursor/reconversion, punctuation, numeric legends, second-stage hints PASS');
     console.log('#275 flick logger: Wasm cardinal/tap, two-contact overlap, dictionary selection, correction, JSON download PASS');
