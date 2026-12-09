@@ -25,7 +25,7 @@ function point(e) {
 }
 function geometry() {
   return {board:rect(board),viewport:{width:innerWidth,height:innerHeight,dpr:devicePixelRatio,
-    visualWidth:visualViewport?.width,visualHeight:visualViewport?.height},
+    visualWidth:window.visualViewport?.width,visualHeight:window.visualViewport?.height},
     keys:[...board.querySelectorAll('[data-entry-id]')].map(k=>({id:k.dataset.entryId,...rect(k)}))};
 }
 function parseDictionary(buffer) {
@@ -127,7 +127,7 @@ function applyActions(actions){
     const v=a.arguments||{};
     switch(a.actionID){
       case 'text.insert':case 'text.directInsert':if(typeof v.text?.base==='string')insertText(v.text.base);break;
-      case 'edit.delete':{let n=Math.max(1,Math.min(100,Number(v.count)||1));while(n--){if(reading)reading=Array.from(reading).slice(0,-1).join('');else committed=Array.from(committed).slice(0,-1).join('');}break;}
+      case 'edit.delete':{let n=Math.max(1,Math.min(100,Math.floor(Number(v.count)||1)));while(n--){if(reading)reading=Array.from(reading).slice(0,-1).join('');else committed=Array.from(committed).slice(0,-1).join('');}break;}
       case 'text.transform':transform(v.table);break;
       case 'conversion.commit':commitKana();break;
       case 'layer.set':pendingLayer=v.layer;break;
