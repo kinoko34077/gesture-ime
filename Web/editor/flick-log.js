@@ -317,7 +317,6 @@ function showLayer(id){
     }else if(guides.length&&!e.id.startsWith('edit.')&&!e.id.startsWith('text.')){
       const s=document.createElement('span');s.className='sub-legend';s.textContent=[...new Set(guides.map(g=>g.label))].join(' ');b.classList.add('has-sub');b.append(s);
     }
-    b.addEventListener('pointerdown',ev=>down(ev,b,e));
     b.addEventListener('lostpointercapture',ev=>{if(active.has(ev.pointerId))finish(ev,true);});
     board.append(b);
   }
@@ -429,7 +428,16 @@ function finish(e,cancel){
 // resolves to the nearest rendered key (ties preserve canonical entry order).
 // Flick direction remains entirely in Rust.
 board.addEventListener('pointerdown',e=>{
-  if(e.target!==board||!surface||e.button!==0)return;
+  if(!surface||e.button!==0)return;
+  const target=e.target.closest?.('[data-entry-id]');
+  if(target&&board.contains(target)){
+    const r=target.getBoundingClientRect();
+    if(e.clientX>=r.left&&e.clientX<=r.right&&e.clientY>=r.top&&e.clientY<=r.bottom){
+      const entry=surface.entries.find(x=>x.id===target.dataset.entryId);if(entry)down(e,target,entry,'key');return;
+    }
+  }
+  // A browser may retarget a touch to a nearby button. Use the delivered
+  // coordinate for genuine gap geometry instead of trusting the target alone.
   let nearest=null,distance=Infinity;
   for(const b of board.querySelectorAll('[data-entry-id]')){
     const r=b.getBoundingClientRect(),dx=Math.max(r.left-e.clientX,0,e.clientX-r.right),dy=Math.max(r.top-e.clientY,0,e.clientY-r.bottom),d=dx*dx+dy*dy;

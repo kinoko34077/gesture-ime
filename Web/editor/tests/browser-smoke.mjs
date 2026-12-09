@@ -902,6 +902,15 @@ try {
     await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[gap]});
     await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
     assert.equal(await logger.locator('#reading').innerText(),'なぬいおあ');
+    // Chromium may expand the native touch target into gaps and report a
+    // snapped coordinate. Independently exercise our own board fallback
+    // with an unadjusted coordinate in the same physical gap.
+    await logger.evaluate(({x,y})=>{
+      const board=document.querySelector('#board');
+      const args={bubbles:true,cancelable:true,pointerId:98,pointerType:'touch',button:0,clientX:x,clientY:y};
+      board.dispatchEvent(new PointerEvent('pointerdown',args));board.dispatchEvent(new PointerEvent('pointerup',args));
+    },gap);
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおああ');
     // Pending conversion leaves previous nodes mounted and rejects obsolete taps.
     await logger.waitForFunction(()=>document.querySelector('#candidates')?.getAttribute('aria-busy')==='false');
     // Synchronously force a new kana before the asynchronous worker result
@@ -914,9 +923,9 @@ try {
       old.click();
       return {sameNode,busy,reading:document.querySelector('#reading').textContent,hints:document.querySelectorAll('.flick-hint').length};
     });
-    assert.deepEqual(pendingFrame,{sameNode:true,busy:'true',reading:'なぬいおああ',hints:0});
+    assert.deepEqual(pendingFrame,{sameNode:true,busy:'true',reading:'なぬいおあああ',hints:0});
     await logger.waitForFunction(()=>document.querySelector('#candidates')?.getAttribute('aria-busy')==='false');
-    assert.equal(await logger.locator('#reading').innerText(),'なぬいおああ');
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおあああ');
     // On hold, the same hint cell DOM identity survives a retarget.
     const hb=await key('kana.a').boundingBox();
     await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(hb,14)]});
@@ -930,9 +939,9 @@ try {
     // Actual calibrated threshold is independent of key height.
     await logger.evaluate(()=>{const r=document.getElementById('flick-threshold');r.value='30';r.dispatchEvent(new Event('change'));});
     await gesturePx('kana.na',0,-29);
-    assert.equal(await logger.locator('#reading').innerText(),'なぬいおああな');
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおあああな');
     await gesturePx('kana.na',0,-35);
-    assert.equal(await logger.locator('#reading').innerText(),'なぬいおああなぬ');
+    assert.equal(await logger.locator('#reading').innerText(),'なぬいおあああなぬ');
     const calibrationDownload=logger.waitForEvent('download');
     await logger.locator('#export').click();
     const calibrationData=JSON.parse(await (await import('node:fs/promises')).readFile(await (await calibrationDownload).path(),'utf8'));
