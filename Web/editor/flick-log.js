@@ -2,6 +2,11 @@
 const $ = id => document.getElementById(id);
 const board = $('board');
 const MAX_POINTS = 100000;
+// Reference: user screenshot 710×1536; kana board y1018–1393, width 710.
+// Geometry and the provisional OSS-inspired threshold are independent parameters.
+const REFERENCE=Object.freeze({width:710,boardHeight:375,bottom:143,columnGap:10,rowGap:9,candidateHeight:73});
+const calibration={heightScale:1,bottomScale:1,thresholdPx:25};
+const HINT_DELAY_MS=90;
 import {MozcConverter, MOZC_SOURCE} from './mozc-converter.js';
 const active = new Map();
 let core, source, profile, surface, layers, layer, pendingLayer, layerStack = [], cols, rows;
@@ -82,9 +87,21 @@ function point(e) {
   return {eventMs:stamp(e),x:e.clientX,y:e.clientY,pressure:e.pressure,width:e.width,height:e.height,
     pointerType:e.pointerType,pointerId:e.pointerId,isPrimary:e.isPrimary};
 }
+function applyCalibration(){
+  const w=Math.min(innerWidth,540),h=window.visualViewport?.height||innerHeight;
+  const scale=w/REFERENCE.width,style=document.documentElement.style;
+  style.setProperty('--key-board-height',Math.min(REFERENCE.boardHeight*scale*calibration.heightScale,h*.46)+'px');
+  style.setProperty('--key-bottom',Math.min(REFERENCE.bottom*scale*calibration.bottomScale,h*.2)+'px');
+  style.setProperty('--key-col-gap',REFERENCE.columnGap*scale+'px');
+  style.setProperty('--key-row-gap',REFERENCE.rowGap*scale+'px');
+  style.setProperty('--candidate-height',REFERENCE.candidateHeight*scale+'px');
+  $('height-value').textContent=Math.round(calibration.heightScale*100)+'%';
+  $('bottom-value').textContent=Math.round(REFERENCE.bottom*scale*calibration.bottomScale)+'px';
+  $('threshold-value').textContent=calibration.thresholdPx+'px';
+}
 function geometry() {
-  return {board:rect(board),viewport:{width:innerWidth,height:innerHeight,dpr:devicePixelRatio,
-    visualWidth:window.visualViewport?.width,visualHeight:window.visualViewport?.height},
+  return {board:rect(board),calibration:{...calibration,reference:'simeji-screenshot-710x1536',normalKanaBoundary:'isotropic physical CSS px; canonical Rust'},viewport:{width:innerWidth,height:innerHeight,dpr:devicePixelRatio,screenWidth:screen.width,screenHeight:screen.height,
+    visualWidth:window.visualViewport?.width,visualHeight:window.visualViewport?.height,visualOffsetTop:window.visualViewport?.offsetTop,visualOffsetLeft:window.visualViewport?.offsetLeft},
     keys:[...board.querySelectorAll('[data-entry-id]')].map(k=>({id:k.dataset.entryId,...rect(k)}))};
 }
 function kanaCandidates() {
@@ -106,7 +123,7 @@ function scheduleConversion() {
   candidateReading='';converted=[];selection=-1;
   clearTimeout(conversionTimer);
   if(!reading) return;
-  conversionTimer=setTimeout(()=>requestConversion(generation),55);
+  conversionTimer=setTimeout(()=>requestConversion(generation),25);
 }
 async function requestConversion(generation) {
   if(generation!==conversionGeneration||!reading||conversionBusy||!conversion?.ready)return;
@@ -120,7 +137,7 @@ async function requestConversion(generation) {
     record('candidates-presented',{reading:input,candidates:candidates(),elapsedMs:now()-start,engine:dictSource});
     renderText();renderCandidates();
   } catch(e) {
-    if(generation===conversionGeneration)$('dictionary-status').textContent='Mozc変換エラー：'+String(e.message||e);
+    if(generation===conversionGeneration){$('dictionary-status').textContent='Mozc変換エラー：'+String(e.message||e);candidateReading=input;converted=[];renderText();renderCandidates();}
   } finally {
     conversionBusy=false;
     if(generation!==conversionGeneration&&reading&&conversion?.ready)requestConversion(conversionGeneration);
@@ -143,24 +160,44 @@ async function loadConversion() {
 }
 function renderCandidates(){
   const region=$('candidates'),list=candidates();
-  // Keep the element under a finger alive until the tap/cancel has completed.
+  // Do not flash kana-only candidates between two successful Mozc responses.
+  // Keep old text visible while pending, but never allow a stale tap to commit.
   if(candidatePointer!==null){candidateDirty=true;return;}
+  const pending=!!reading&&!!conversion?.ready&&candidateReading!==reading;
+  region.setAttribute('aria-busy',String(pending));
+  if(pending){
+    for(const node of region.querySelectorAll('.candidate-selected')){node.classList.remove('candidate-selected');node.setAttribute('aria-pressed','false');}
+    return;
+  }
   const signature=JSON.stringify([reading,list,selection]);
   if(signature===candidateSignature)return;
   candidateSignature=signature;
-  const oldScroll=region.scrollLeft;
-  region.replaceChildren();
-  if(!reading){region.textContent='変換候補';return;}
+  if(!reading){if(region.querySelector('button')||region.textContent!=='変換候補')region.textContent='変換候補';region.dataset.reading='';return;}
+  const oldScroll=region.scrollLeft, sameReading=region.dataset.reading===reading;
+  const available=new Map([...region.querySelectorAll('button')].map(b=>[b.dataset.identity,b]));
+  // Stable keyed reconciliation: reuse equal candidate elements and only move
+  // those whose order actually changes. No blank intermediate frame.
+  for(const node of [...region.childNodes])if(node.nodeType===Node.TEXT_NODE)node.remove();
+  const wanted=new Set();
   for(const [i,c] of list.entries()){
-    const b=document.createElement('button');b.type='button';b.dataset.candidate=c.text;b.dataset.consume=String(c.consume);
-    const text=document.createElement('span');text.className='candidate-text';text.textContent=c.text;b.append(text);
-    if(c.consume<reading.length){const part=document.createElement('small');part.className='candidate-range';part.textContent='先頭'+c.consume+'字';b.append(part);}
-    b.classList.toggle('candidate-selected',i===selection);
-    b.setAttribute('aria-pressed',String(i===selection));b.setAttribute('aria-label',c.text+(c.consume<reading.length?'、先頭'+c.consume+'字を変換':'、全文を変換'));
-    b.addEventListener('click',()=>selectCandidate(c));region.append(b);
+    const identity=JSON.stringify([c.text,c.consume]);wanted.add(identity);
+    let b=available.get(identity);
+    if(!b){
+      b=document.createElement('button');b.type='button';b.dataset.identity=identity;b.dataset.candidate=c.text;b.dataset.consume=String(c.consume);
+      const text=document.createElement('span');text.className='candidate-text';text.textContent=c.text;b.append(text);
+    }
+    let part=b.querySelector('.candidate-range');
+    if(c.consume<reading.length){if(!part){part=document.createElement('small');part.className='candidate-range';b.append(part);}part.textContent='先頭'+c.consume+'字';}
+    else part?.remove();
+    b.classList.toggle('candidate-selected',i===selection);b.setAttribute('aria-pressed',String(i===selection));
+    b.setAttribute('aria-label',c.text+(c.consume<reading.length?'、先頭'+c.consume+'字を変換':'、全文を変換'));
+    const expectedReading=reading;b.dataset.reading=expectedReading;b.onclick=()=>selectCandidate(c,expectedReading);
+    if(region.children[i]!==b)region.insertBefore(b,region.children[i]||null);
   }
-  region.scrollLeft=oldScroll;
-  if(selection>=0){const b=region.children[selection];if(b)region.scrollLeft=Math.max(0,Math.min(region.scrollLeft,b.offsetLeft-region.offsetLeft),b.offsetLeft-region.offsetLeft+b.offsetWidth-region.clientWidth);}
+  for(const b of [...region.querySelectorAll('button')])if(!wanted.has(b.dataset.identity))b.remove();
+  region.dataset.reading=reading;
+  region.scrollLeft=sameReading?oldScroll:0;
+  if(selection>=0){const b=region.children[selection];if(b){const left=b.offsetLeft-region.offsetLeft;region.scrollLeft=Math.max(0,Math.min(region.scrollLeft,left),left+b.offsetWidth-region.clientWidth);}}
 }
 function render(){
   scheduleConversion();renderText();renderCandidates();
@@ -172,8 +209,8 @@ function commitCandidate(c,method){
   replaceCommitted(c.text);reading=reading.slice(c.consume);readingCaret=reading.length;
   changed();record('candidate',{before,selected:c,method,after:stateSnapshot()});
 }
-function selectCandidate(c){
-  if(!candidates().some(x=>x.text===c.text&&x.consume===c.consume))return;
+function selectCandidate(c,expectedReading){
+  if(expectedReading!==reading||(conversion?.ready&&candidateReading!==reading)||!candidates().some(x=>x.text===c.text&&x.consume===c.consume)){record('candidate-stale-rejected',{expectedReading,reading,selected:c});return;}
   commitCandidate(c,'tap');render();
 }
 function cycleCandidate(){
@@ -296,47 +333,62 @@ function previewContact(a,advance=false){
     const last=r.trace.samples.at(-1);
     if(last.terminal)return;
     const s=inspectSurface(a.layer,last.boardId),rootId=layers.find(l=>l.id===a.layer)?.rootBoardId;
-    if(s.boardId===rootId){a.popup?.remove();a.popup=null;a.hintSignature=null;a.hintBoard=null;return;}
+    if(s.boardId===rootId){if(a.popup)a.popup.hidden=true;a.hintBoard=null;return;}
+    // Ordinary fast taps do not need a full popup. Stage 2 is immediate.
+    if(!a.popup&&last.stageDepth<2&&now()-a.start.eventMs<HINT_DELAY_MS)return;
     if(!a.popup){
       a.popup=document.createElement('div');a.popup.className='flick-hint';a.popup.setAttribute('aria-hidden','true');a.popup.dataset.contactId=a.id;document.body.append(a.popup);
     }
-    const popup=a.popup,signature=s.boardId+'|'+last.stageDepth+'|'+last.candidateEntryId;
-    if(a.hintSignature===signature)return;a.hintSignature=signature;
-    if(a.hintBoard!==s.boardId){a.hintBoard=s.boardId;a.hintAnchor=last.stageDepth>1?a.last:a.start;}
-    popup.dataset.boardId=s.boardId;popup.dataset.stageDepth=String(last.stageDepth);popup.replaceChildren();
-    const badge=document.createElement('span');badge.className='hint-stage';badge.textContent='Stage '+Math.max(1,last.stageDepth);popup.append(badge);
-    const grid=document.createElement('div');grid.className='hint-grid';
-    const minX=Math.min(...s.entries.map(e=>e.rect.x)),minY=Math.min(...s.entries.map(e=>e.rect.y));
-    const maxX=Math.max(...s.entries.map(e=>e.rect.x+e.rect.width)),maxY=Math.max(...s.entries.map(e=>e.rect.y+e.rect.height));
-    grid.style.gridTemplateColumns='repeat('+Math.max(1,maxX-minX)+',1fr)';grid.style.gridTemplateRows='repeat('+Math.max(1,maxY-minY)+',1fr)';
-    for(const e of s.entries){
-      const item=document.createElement('span');item.className='hint-cell';item.dataset.entryId=e.id;
-      item.textContent=e.text||e.id;item.classList.toggle('hint-active',e.id===last.candidateEntryId||e.id===last.currentEndpointEntryId);
-      item.style.gridColumn=(e.rect.x-minX+1)+' / span '+e.rect.width;item.style.gridRow=(e.rect.y-minY+1)+' / span '+e.rect.height;grid.append(item);
+    const popup=a.popup;popup.hidden=false;
+    // Update content/geometry only at a real Board transition, not for every
+    // candidate change. This avoids DOM recreation and repositioning flicker.
+    if(a.hintBoard!==s.boardId){
+      a.hintBoard=s.boardId;a.hintAnchor=last.stageDepth>1?a.last:a.start;
+      popup.dataset.boardId=s.boardId;popup.dataset.stageDepth=String(last.stageDepth);popup.replaceChildren();
+      const badge=document.createElement('span');badge.className='hint-stage';badge.textContent='Stage '+Math.max(1,last.stageDepth);popup.append(badge);
+      const grid=document.createElement('div');grid.className='hint-grid';
+      const minX=Math.min(...s.entries.map(e=>e.rect.x)),minY=Math.min(...s.entries.map(e=>e.rect.y));
+      const maxX=Math.max(...s.entries.map(e=>e.rect.x+e.rect.width)),maxY=Math.max(...s.entries.map(e=>e.rect.y+e.rect.height));
+      grid.style.gridTemplateColumns='repeat('+Math.max(1,maxX-minX)+',1fr)';grid.style.gridTemplateRows='repeat('+Math.max(1,maxY-minY)+',1fr)';
+      for(const e of s.entries){
+        const item=document.createElement('span');item.className='hint-cell';item.dataset.entryId=e.id;
+        item.textContent=e.text||e.id;
+        item.style.gridColumn=(e.rect.x-minX+1)+' / span '+e.rect.width;item.style.gridRow=(e.rect.y-minY+1)+' / span '+e.rect.height;grid.append(item);
+      }
+      popup.append(grid);
+      const v=window.visualViewport,w=v?.width||innerWidth,h=v?.height||innerHeight;
+      const x=a.hintAnchor.x,y=a.hintAnchor.y;const size=Math.min(180,Math.max(110,a.key.width*2.35),w-12);
+      popup.style.width=size+'px';popup.style.left=Math.max(6,Math.min(w-size-6,x-size/2))+'px';
+      popup.style.top=Math.max(4,Math.min(h-popup.offsetHeight-4,y-popup.offsetHeight/2))+'px';
     }
-    popup.append(grid);
-    const v=window.visualViewport,w=v?.width||innerWidth,h=v?.height||innerHeight;
-    const x=a.hintAnchor.x,y=a.hintAnchor.y;const size=Math.min(210,w-12);
-    popup.style.width=size+'px';popup.style.left=Math.max(6,Math.min(w-size-6,x-size/2))+'px';
-    popup.style.top=Math.max(4,Math.min(h-popup.offsetHeight-4,y-popup.offsetHeight/2))+'px';
+    const target=last.currentEndpointEntryId||last.candidateEntryId;
+    for(const item of popup.querySelectorAll('.hint-cell'))item.classList.toggle('hint-active',item.dataset.entryId===target);
   }catch(err){if(!a.hintFailed){a.hintFailed=true;record('hint-error',{contactId:a.id,message:String(err.message||err)});}}
 }
 function queueHint(a){if(a.hintFrame)return;a.hintFrame=requestAnimationFrame(()=>{a.hintFrame=0;previewContact(a);});}
-function down(e,b,entry){
+function down(e,b,entry,hitSource='key'){
   if(e.button!==0||active.has(e.pointerId))return;
   e.preventDefault();const p=point(e),box=rect(board),key=rect(b);
   // Logical Profile cell pitch, not the width of a two-cell physical key.
   const css=getComputedStyle(board),colPitch=parseFloat(css.gridTemplateColumns)+parseFloat(css.columnGap),rowPitch=parseFloat(css.gridTemplateRows)+parseFloat(css.rowGap);
-  const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,start:p,last:p,lastReplay:0,events:[],cellWidth:colPitch||box.width/cols,cellHeight:rowPitch||box.height/rows};
-  record('down',{contactId:a.id,entryId:entry.id,layer,point:p,otherContacts:[...active.values()].map(x=>x.id),board:box,key,logicalCell:{width:a.cellWidth,height:a.cellHeight}});
+  const logicalCell={width:colPitch||box.width/cols,height:rowPitch||box.height/rows};
+  // All ten normal Kana keys have four cardinal targets at radius 2 logical cells.
+  // Supply a square reference cell to the SAME Rust classifier, so 45-degree
+  // boundaries are physical rather than distorted by a short/wide key.
+  // Keep eight-way, punctuation, utility and staged geometry unchanged.
+  const ordinary=layer==='layer.ja'&&/^kana\.(a|ka|sa|ta|na|ha|ma|ya|ra|wa)$/.test(entry.id);
+  const unit=calibration.thresholdPx/(2*profile.gesturePolicy.initialCellCommitDistance);
+  const replayCell=ordinary?{width:unit,height:unit}:logicalCell;
+  const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,key,start:p,last:p,lastReplay:0,events:[],cellWidth:replayCell.width,cellHeight:replayCell.height};
+  record('down',{contactId:a.id,entryId:entry.id,layer,point:p,otherContacts:[...active.values()].map(x=>x.id),board:box,key,logicalCell,replayCell,hitSource,thresholdPx:ordinary?calibration.thresholdPx:null});
   active.set(e.pointerId,a);b.classList.add('pressed');
   try{b.setPointerCapture(e.pointerId);}catch{}
-  previewContact(a);a.holdHint=setTimeout(()=>previewContact(a,true),330);
+  a.initialHint=setTimeout(()=>previewContact(a,true),HINT_DELAY_MS);a.holdHint=setTimeout(()=>previewContact(a,true),330);
 }
 function sample(a,e){
   const p=point(e);record('move',{contactId:a.id,point:p});a.last=p;
   const ms=Math.max(a.lastReplay,Math.round(p.eventMs-a.start.eventMs));
-  if(ms-a.lastReplay>=12&&a.events.length<240){
+  if(a.events.length<240){
     a.events.push({kind:'move',x:p.x-a.start.x,y:p.y-a.start.y,atMs:ms});a.lastReplay=ms;
   }
 }
@@ -350,7 +402,7 @@ function finish(e,cancel){
   const a=active.get(e.pointerId);if(!a)return;e.preventDefault();
   const p=point(e),ms=Math.max(a.lastReplay,Math.round(p.eventMs-a.start.eventMs),0);
   record(cancel?'cancel':'up',{contactId:a.id,point:p,otherContacts:[...active.values()].filter(x=>x!==a).map(x=>x.id)});
-  active.delete(e.pointerId);clearTimeout(a.holdHint);cancelAnimationFrame(a.hintFrame||0);a.popup?.remove();if(![...active.values()].some(x=>x.b===a.b))a.b.classList.remove('pressed');
+  active.delete(e.pointerId);clearTimeout(a.initialHint);clearTimeout(a.holdHint);cancelAnimationFrame(a.hintFrame||0);a.popup?.remove();if(![...active.values()].some(x=>x.b===a.b))a.b.classList.remove('pressed');
   if(!cancel&&(p.x!==a.start.x||p.y!==a.start.y||a.events.length)){
     a.events.push({kind:'move',x:p.x-a.start.x,y:p.y-a.start.y,atMs:ms});
   }
@@ -369,6 +421,18 @@ function finish(e,cancel){
   }catch(err){record('error',{contactId:a.id,message:String(err.message||err)});$('status').textContent='判定エラー：'+String(err.message||err);}
   render();
 }
+// Key-to-key visual gaps are part of the touch surface. A down in a gap
+// resolves to the nearest rendered key (ties preserve canonical entry order).
+// Flick direction remains entirely in Rust.
+board.addEventListener('pointerdown',e=>{
+  if(e.target!==board||!surface||e.button!==0)return;
+  let nearest=null,distance=Infinity;
+  for(const b of board.querySelectorAll('[data-entry-id]')){
+    const r=b.getBoundingClientRect(),dx=Math.max(r.left-e.clientX,0,e.clientX-r.right),dy=Math.max(r.top-e.clientY,0,e.clientY-r.bottom),d=dx*dx+dy*dy;
+    if(d<distance){nearest=b;distance=d;}
+  }
+  if(nearest){const entry=surface.entries.find(x=>x.id===nearest.dataset.entryId);if(entry)down(e,nearest,entry,'gap');}
+});
 window.addEventListener('pointermove',move,{passive:false});
 window.addEventListener('pointerup',e=>finish(e,false),{passive:false});
 window.addEventListener('pointercancel',e=>finish(e,true),{passive:false});
@@ -391,10 +455,19 @@ $('select-range').addEventListener('click',()=>{
   record('selection',{before,after:stateSnapshot()});render();
 });
 $('reconvert').addEventListener('click',reconvertSelection);
-window.addEventListener('resize',()=>{if(core&&layer)record('layout',{layer,geometry:geometry()});});
+function viewportChanged(){applyCalibration();if(core&&layer)record('layout',{layer,geometry:geometry()});}
+window.addEventListener('resize',viewportChanged);
+window.visualViewport?.addEventListener('resize',viewportChanged);
+for(const [id,property] of [['key-height','heightScale'],['key-bottom','bottomScale'],['flick-threshold','thresholdPx']]){
+  $(id).addEventListener('change',e=>{
+    if(active.size){e.target.value=calibration[property];return;}
+    const value=Number(e.target.value);if(!Number.isFinite(value))return;
+    calibration[property]=value;applyCalibration();record('calibration',{...calibration,geometry:geometry()});
+  });
+}
 $('export').addEventListener('click',()=>{
   record('export',{activeContacts:[...active.values()].map(x=>x.id)});
-  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'bottom-pinned-hints-v3',dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
+  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
   const url=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='flick-log-'+startISO.replace(/[:.]/g,'-')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 });
@@ -417,7 +490,7 @@ async function boot(){
     [center.resolver,west.resolver]=[west.resolver,center.resolver];
     source=JSON.stringify(profile);
     const result=JSON.parse(core.inspect_profile(source));if(!result.ok)throw Error(result.error);layers=result.profile.layers;
-    showLayer(result.profile.initialLayerId);$('status').textContent='入力可能 · 通常フリック計測';$('reset').disabled=false;render();
+    applyCalibration();showLayer(result.profile.initialLayerId);$('status').textContent='入力可能 · 通常フリック計測';$('reset').disabled=false;render();
     loadConversion();
   }catch(e){$('status').textContent='初期化失敗：'+String(e.message||e);core=null;}
 }

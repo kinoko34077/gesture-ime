@@ -23,9 +23,24 @@ header,.tools,#status,#dictionary-status,#stats{flex:none}
 .measure-info #stats,.measure-info #dictionary-status{margin:0}.measure-info details{margin:0}.measure-info details[open]{position:absolute;z-index:110;top:38px;left:10px;right:10px;background:#f4f5f8;border:1px solid #aaa;padding:8px;max-height:45dvh;overflow:auto}
 @media(prefers-color-scheme:dark){.sub-legend,.candidate-range{color:#a6adb8}.flick-hint{background:#303b50;color:#fff}.hint-cell{background:#474d59;color:white}.hint-active{background:#416eb9}.hint-stage{color:#c2d4f3}.measure-info details[open]{background:#22262c}#output mark{background:#385c96}}
 @media(max-height:520px){#board{height:clamp(155px,43dvh,220px)}#status,#dictionary-status,#stats{font-size:10px}#candidates{height:38px}.measure-info{max-height:24px}.tools{margin-top:3px}.tools button{min-height:26px}.key{font-size:18px}}
+/* Reference geometry comes from the supplied 710×1536 screenshot. Keep
+   the 5-column key field flush to screen width; lower empty area is part
+   of the reference, not unused flexible space. */
+main{padding:8px 0 0}
+main>header,main>#status,main>#output,main>#editor-tools,main>.tools,main>.measure-info{margin-left:10px;margin-right:10px}
+#keyboard-area{padding-bottom:max(var(--key-bottom,78px),env(safe-area-inset-bottom));border-radius:22px 22px 0 0;background:#e5e8ee}
+#board{height:var(--key-board-height,206px);padding:0 .7%;column-gap:var(--key-col-gap,5.5px);row-gap:var(--key-row-gap,5px);border-radius:0;background:transparent}
+#candidates{height:var(--candidate-height,40px);padding:3px 6px;gap:4px}
+#candidates button{border:0;background:transparent;min-height:30px}
+.key{border:0;border-radius:clamp(8px,3.1vw,16px);box-shadow:none;background:#fff;font-size:24px;min-height:0}
+.key.utility{background:#d8dce4;font-size:15px}.key.pressed{background:#b9cfff}
+.flick-hint[hidden]{display:none}.flick-hint{padding:4px}.hint-grid{gap:2px}.hint-cell{font-size:20px}
+.calibration{display:grid;gap:6px;margin:8px 0}.calibration label{display:grid;grid-template-columns:1fr 70px;align-items:center;gap:4px}.calibration input{grid-column:1/-1;width:100%}
+@media(prefers-color-scheme:dark){#keyboard-area{background:#1f1f1f}#board{background:transparent}.key{background:#363636;color:#fff}.key.utility{background:#252525}.key.pressed{background:#485a77}.guide{color:#969696}.sub-legend{color:#929292}#candidates button{color:#fff}}
+@media(max-height:520px){#board{height:var(--key-board-height,160px)}#keyboard-area{padding-bottom:max(var(--key-bottom,30px),env(safe-area-inset-bottom))}}
 </style></head><body><main><header><h1>フリック入力ログ</h1><a href="./">Studioへ戻る</a></header>
 <div id="status" role="status">共通Rustを読込中…</div><div id="output" role="textbox" aria-readonly="true" aria-label="入力結果"><span id="committed"></span><span id="reading"></span><span id="suffix"></span></div>
 <div id="editor-tools"><button id="cursor-left" aria-label="カーソルを左へ">←</button><button id="cursor-right" aria-label="カーソルを右へ">→</button><button id="select-range">選択</button><button id="reconvert" disabled>再変換</button></div>
 <div class="tools"><button id="export" disabled>ログを保存（JSON）</button><button id="reset" disabled>新しい計測</button></div><div class="measure-info"><p id="stats"><span id="recording">● 記録中</span> <span id="counts">0 接触</span></p><p id="dictionary-status" role="status">Mozc辞書を読込中…</p>
-<details><summary>記録内容・変換の制限</summary><p>画面上の接触開始・移動・終了・同時接触、Rust判定、変換・訂正と入力内容を記録。空中の指は測れません。指IDは接触単位です。入力内容とログは端末内のページメモリだけに保持し、送信しません。閉じる前にJSONを保存してください。</p><p>漢字候補はMozc（hechima WebAssembly版）による文節変換です。学習は無効で、入力はブラウザ内で処理します。初回は辞書の読込みが必要です。<a href="./vendor/mozc/THIRD_PARTY_NOTICES.md">第三者ライセンス</a> · <a href="./vendor/mozc/LICENSE">hechima MIT</a></p></details></div><div id="keyboard-area"><div id="candidates" aria-label="変換候補"></div><div id="board" aria-label="フリックキーボード"></div></div>
+<details><summary>記録・入力調整</summary><div class="calibration"><label>キー盤面高さ <output id="height-value">100%</output><input id="key-height" type="range" min="0.75" max="1.25" step="0.05" value="1"></label><label>表示域下端からの余白 <output id="bottom-value">78px</output><input id="key-bottom" type="range" min="0" max="1.5" step="0.05" value="1"></label><label>通常かなフリック距離 <output id="threshold-value">25px</output><input id="flick-threshold" type="range" min="15" max="40" step="1" value="25"></label><p>初期値：実機画像比率の高さ・余白、通常かなは独立した暫定25 CSS px（Simejiの内部値ではありません）。Web表示域とOSキーボードの位置差は余白で調整できます。調整値は計測ログに記録されます。</p></div><p>画面上の接触開始・移動・終了・同時接触、Rust判定、変換・訂正と入力内容を記録。空中の指は測れません。指IDは接触単位です。入力内容とログは端末内のページメモリだけに保持し、送信しません。閉じる前にJSONを保存してください。</p><p>漢字候補はMozc（hechima WebAssembly版）による文節変換です。学習は無効で、入力はブラウザ内で処理します。初回は辞書の読込みが必要です。<a href="./vendor/mozc/THIRD_PARTY_NOTICES.md">第三者ライセンス</a> · <a href="./vendor/mozc/LICENSE">hechima MIT</a></p></details></div><div id="keyboard-area"><div id="candidates" aria-label="変換候補"></div><div id="board" aria-label="フリックキーボード"></div></div>
 </main><script type="module" src="./flick-log.js"></script></body></html>
