@@ -770,16 +770,14 @@ try {
   try {
     const logger = await loggerContext.newPage();
     logger.on('pageerror', error => errors.push(String(error)));
-    // Deterministic local conversion fixture; not proof of upstream availability.
-    await logger.route('https://raw.githubusercontent.com/skk-dev/dict/**', route => route.fulfill({
-      status:200,contentType:'text/plain; charset=utf-8',headers:{'access-control-allow-origin':'*'},
-      body:';; okuri-nasi entries.\nあい /愛/藍/\nか /蚊/\n'
-    }));
+    // Real same-origin Mozc worker/dictionary, not mocked conversion.
     await logger.goto('http://127.0.0.1:8765/flick-log.html');
     await logger.waitForFunction(()=>document.querySelector('#status')?.textContent.includes('入力可能'));
-    await logger.waitForFunction(()=>document.querySelector('#dictionary-status')?.textContent.includes('2 語'));
+    await logger.waitForFunction(()=>document.querySelector('#dictionary-status')?.textContent.includes('Mozc変換 使用可能'),null,{timeout:120000});
     const key = id => logger.locator('[data-entry-id="'+id+'"]');
     const output = () => logger.locator('#output').innerText();
+    const emoji=await key('utility.open').boundingBox(), small=await key('kana.transform').boundingBox();
+    assert.ok(emoji.x<small.x&&Math.abs(emoji.y-small.y)<2,'small kana key right of emoji');
     await key('kana.a').tap();
     assert.equal(await output(),'あ');
     const a = await key('kana.a').boundingBox();
@@ -789,7 +787,7 @@ try {
     await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(a,1,-a.width*.8)]});
     await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
     await logger.waitForFunction(()=>document.querySelector('#reading')?.textContent==='あい');
-    await logger.locator('[data-candidate="愛"]').click();
+    await logger.locator('[data-candidate="愛"]').first().click({timeout:20000});
     assert.equal(await output(),'愛');
     const ka=await key('kana.ka').boundingBox(), sa=await key('kana.sa').boundingBox();
     await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(ka,2)]});
@@ -805,6 +803,25 @@ try {
     await key('text.enter').tap();
     assert.equal(await logger.locator('#committed').innerText(),'愛'+beforeTransform.slice(0,1));
     assert.equal(await logger.locator('#reading').innerText(),'');
+    // Inflected words must come from actual Mozc; input by real touch.
+    const prefix=await logger.locator('#committed').innerText();
+    const flick=async(id,dx,dy)=>{
+      const box=await key(id).boundingBox();
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(box,10)]});
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(box,10,dx*box.width*.8,dy*box.height*.8)]});
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    };
+    await key('kana.ta').tap();await flick('kana.ha',1,0);await key('kana.transform').tap();
+    await key('kana.ma').tap();await flick('kana.sa',-1,0);await key('kana.ta').tap();
+    assert.equal(await logger.locator('#reading').innerText(),'たべました');
+    await logger.locator('[data-candidate="食べました"]').first().click({timeout:20000});
+    assert.equal(await logger.locator('#committed').innerText(),prefix+'食べました');
+    // A multiword phrase has a whole-reading candidate, not isolated dictionary hits.
+    await flick('kana.ka',-1,0);await flick('kana.ya',0,1);await key('kana.transform').tap();
+    await flick('kana.a',0,-1);await key('kana.ha').tap();
+    assert.equal(await logger.locator('#reading').innerText(),'きょうは');
+    await logger.locator('[data-candidate="今日は"]').first().click({timeout:20000});
+    assert.equal(await logger.locator('#committed').innerText(),prefix+'食べました今日は');
     const downloadPromise=logger.waitForEvent('download');
     await logger.locator('#export').click();
     const download=await downloadPromise;
@@ -815,7 +832,9 @@ try {
     assert.ok(data.records.some(r=>r.kind==='move'&&Number.isFinite(r.point.eventMs)));
     assert.ok(data.records.some(r=>r.kind==='result'&&r.actions.some(a=>a.actionID==='text.insert')));
     assert.ok(data.records.some(r=>r.kind==='candidate'&&r.selected.text==='愛'));
-    assert.equal(data.final.committed,'愛'+beforeTransform.slice(0,1));
+    assert.equal(data.final.committed,prefix+'食べました今日は');
+    assert.ok(data.dictionarySource.includes('Mozc'));
+    assert.ok(data.records.some(r=>r.kind==='candidates-presented'&&r.reading==='たべました'&&r.candidates.some(c=>c.text==='食べました'&&c.source==='mozc')));
     console.log('#275 flick logger: Wasm cardinal/tap, two-contact overlap, dictionary selection, correction, JSON download PASS');
   } finally { await loggerContext.close(); }
 

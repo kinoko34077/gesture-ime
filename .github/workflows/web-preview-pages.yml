@@ -39,6 +39,7 @@ jobs:
         run: |
           mkdir -p site/wasm
           cp -R Web/editor/. site/
+          python3 Web/editor/stage-mozc-assets.py site/vendor/mozc
           cp App/KeyboardExtension/Resources/default-ja.json site/default-ja.json
           cp Shared/GestureIMECoreWeb/pkg-web/gesture_ime_core_web.js site/wasm/
           cp Shared/GestureIMECoreWeb/pkg-web/gesture_ime_core_web_bg.wasm site/wasm/
@@ -50,6 +51,8 @@ jobs:
           test -s site/sw.js
       - name: Validate JS and packaged Web static paths
         run: |
+          node --check Web/editor/mozc-converter.js
+          node --check Web/editor/flick-log.js
           node --check Web/editor/app.js
           node --check Web/editor/host-browser.js
           node --check Web/editor/sw.js
