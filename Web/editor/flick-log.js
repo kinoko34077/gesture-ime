@@ -48,7 +48,8 @@ function renderText(){
   }
   $('select-range').classList.toggle('selected-control',anchor!==null);
   $('reconvert').disabled=!!reading||lo===hi||!conversion?.ready||reconverting;
-  $('output').scrollTop=$('output').scrollHeight;
+  const output=$('output'),target=output.querySelector('.text-caret,mark');
+  if(target){const box=output.getBoundingClientRect(),r=target.getBoundingClientRect();if(r.top<box.top+6)output.scrollTop+=r.top-box.top-6;else if(r.bottom>box.bottom-6)output.scrollTop+=r.bottom-box.bottom+6;}
 }
 function outputTap(e){
   if(e.button!==0)return;
@@ -218,7 +219,8 @@ async function reconvertSelection(){
     if(editRevision!==rev||!result?.reading||!result.candidates.length)return;
     replaceCommitted('');reading=result.reading;readingCaret=reading.length;changed();
     conversionGeneration++;clearTimeout(conversionTimer);requestedReading=reading;candidateReading=reading;
-    converted=result.candidates;
+    converted=[...result.candidates];
+    if(!converted.some(c=>c.text===text&&c.consume===reading.length))converted.push({text,consume:reading.length,source:'original'});
     record('reconversion',{before,source:text,after:stateSnapshot(),candidates:converted});
   }catch(e){$('dictionary-status').textContent='再変換エラー：'+String(e.message||e);}
   finally{reconverting=false;render();}
@@ -294,7 +296,7 @@ function previewContact(a,advance=false){
     const last=r.trace.samples.at(-1);
     if(last.terminal)return;
     const s=inspectSurface(a.layer,last.boardId),rootId=layers.find(l=>l.id===a.layer)?.rootBoardId;
-    if(s.boardId===rootId){a.popup?.remove();a.popup=null;return;}
+    if(s.boardId===rootId){a.popup?.remove();a.popup=null;a.hintSignature=null;a.hintBoard=null;return;}
     if(!a.popup){
       a.popup=document.createElement('div');a.popup.className='flick-hint';a.popup.setAttribute('aria-hidden','true');a.popup.dataset.contactId=a.id;document.body.append(a.popup);
     }
