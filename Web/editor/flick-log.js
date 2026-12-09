@@ -11,15 +11,19 @@ import {MozcConverter, MOZC_SOURCE} from './mozc-converter.js';
 const active = new Map();
 let core, source, profile, surface, layers, layer, pendingLayer, layerStack = [], cols, rows;
 let committed = '', reading = '', records = [], dropped = 0, contacts = 0, seq = 0, sessionStart = performance.now(), startISO = new Date().toISOString(), dictSource = null;
-let caret=0, readingCaret=0, anchor=null, selection=-1, queuedCycles=0, candidateSignature='', candidatePointer=null, candidateDirty=false;
+let caret=0, readingCaret=0, anchor=null, selection=-1, queuedCycles=0, candidateSignature='', candidatePointers=new Map(), candidateDirty=false;
+let pendingConfirm=null;
 let editRevision=0, reconverting=false;
 const surfaces=new Map();
 let conversion = null, candidateReading = '', converted = [], requestedReading = null, conversionTimer = null, conversionBusy = false, conversionGeneration = 0;
 const now = () => performance.now() - sessionStart;
 const stateSnapshot=()=>({committed,reading,caret,readingCaret,anchor,selectedCandidate:selection});
 const range=()=>anchor===null?[caret,caret]:[Math.min(anchor,caret),Math.max(anchor,caret)];
-const prev=(s,i)=>i-((Array.from(s.slice(0,i)).at(-1)||'').length);
-const next=(s,i)=>i+((Array.from(s.slice(i))[0]||'').length);
+const segmenter=typeof Intl.Segmenter==='function'?new Intl.Segmenter('ja',{granularity:'grapheme'}):null;
+function boundaries(s){return segmenter?[...segmenter.segment(s)].map(x=>x.index).concat(s.length):[0,...Array.from(s).reduce((a,c)=>{a.push((a.at(-1)||0)+c.length);return a;},[])];}
+const prev=(s,i)=>boundaries(s).findLast(x=>x<i)??0;
+const next=(s,i)=>boundaries(s).find(x=>x>i)??s.length;
+const snap=(s,i)=>boundaries(s).reduce((a,b)=>Math.abs(b-i)<Math.abs(a-i)?b:a,0);
 function clearSelection(){selection=-1;queuedCycles=0;}
 function changed(){editRevision++;clearSelection();}
 function replaceCommitted(t){const [lo,hi]=range();committed=committed.slice(0,lo)+t+committed.slice(hi);caret=lo+t.length;anchor=null;}
@@ -52,12 +56,16 @@ function renderText(){
     s.textContent=tail;
   }
   $('select-range').classList.toggle('selected-control',anchor!==null);
+  for(const id of ['cursor-left','cursor-right','select-range'])$(id).disabled=!!pendingConfirm;
+  const enter=board.querySelector('[data-entry-id="text.enter"] .key-label'),space=board.querySelector('[data-entry-id="text.space"] .key-label');
+  if(enter)enter.textContent=reading?'確定':'改行';if(space)space.textContent=reading?'変換':'空白';
   $('reconvert').disabled=!!reading||lo===hi||!conversion?.ready||reconverting;
   const output=$('output'),target=output.querySelector('.text-caret,mark');
   if(target){const box=output.getBoundingClientRect(),r=target.getBoundingClientRect();if(r.top<box.top+6)output.scrollTop+=r.top-box.top-6;else if(r.bottom>box.bottom-6)output.scrollTop+=r.bottom-box.bottom+6;}
 }
 function outputTap(e){
   if(e.button!==0)return;
+  if(pendingConfirm)return;
   const el=e.target.closest('#committed,#reading,#suffix');if(!el)return;
   const pos=document.caretPositionFromPoint?.(e.clientX,e.clientY);
   const r=pos?null:document.caretRangeFromPoint?.(e.clientX,e.clientY);
@@ -65,8 +73,8 @@ function outputTap(e){
   if(!node||!el.contains(node))return;
   const local=document.createRange();local.selectNodeContents(el);local.setEnd(node,offset);
   const i=local.toString().length,before=stateSnapshot();
-  if(el.id==='reading'&&reading){clearSelection();readingCaret=Math.min(i,reading.length);}
-  else if(!reading){const [lo,hi]=range();caret=Math.min(committed.length,(el.id==='suffix'?(lo!==hi?hi:caret):0)+i);}
+  if(el.id==='reading'&&reading){const c=selected();const mapped=c?(i<=c.text.length?c.consume:c.consume+i-c.text.length):i;clearSelection();readingCaret=snap(reading,mapped);}
+  else if(!reading){const [lo,hi]=range();caret=snap(committed,Math.min(committed.length,(el.id==='suffix'?(lo!==hi?hi:caret):0)+i));}
   else return; // keep unconfirmed text when editing; confirm first to move outside.
   editRevision++;record('cursor',{method:'text-tap',before,after:stateSnapshot()});render();
 }
@@ -96,7 +104,7 @@ function applyCalibration(){
   style.setProperty('--key-row-gap',REFERENCE.rowGap*scale+'px');
   style.setProperty('--candidate-height',REFERENCE.candidateHeight*scale+'px');
   $('height-value').textContent=Math.round(calibration.heightScale*100)+'%';
-  $('bottom-value').textContent=Math.round(REFERENCE.bottom*scale*calibration.bottomScale)+'px';
+  $('bottom-value').textContent=Math.round(Math.min(REFERENCE.bottom*scale*calibration.bottomScale,h*.2))+'px';
   $('threshold-value').textContent=calibration.thresholdPx+'px';
 }
 function geometry() {
@@ -135,9 +143,10 @@ async function requestConversion(generation) {
     converted=result;candidateReading=input;
     if(queuedCycles){const count=candidates().length;selection=count?(queuedCycles-1)%count:-1;queuedCycles=0;}
     record('candidates-presented',{reading:input,candidates:candidates(),elapsedMs:now()-start,engine:dictSource});
+    if(pendingConfirm&&pendingConfirm.reading===input)finishPendingConfirm('converted');
     renderText();renderCandidates();
   } catch(e) {
-    if(generation===conversionGeneration){$('dictionary-status').textContent='Mozc変換エラー：'+String(e.message||e);candidateReading=input;converted=[];renderText();renderCandidates();}
+    if(generation===conversionGeneration){$('dictionary-status').textContent='Mozc変換エラー：'+String(e.message||e);candidateReading=input;converted=[];if(pendingConfirm)finishPendingConfirm('fallback');renderText();renderCandidates();}
   } finally {
     conversionBusy=false;
     if(generation!==conversionGeneration&&reading&&conversion?.ready)requestConversion(conversionGeneration);
@@ -162,7 +171,7 @@ function renderCandidates(){
   const region=$('candidates'),list=candidates();
   // Do not flash kana-only candidates between two successful Mozc responses.
   // Keep old text visible while pending, but never allow a stale tap to commit.
-  if(candidatePointer!==null){candidateDirty=true;return;}
+  if(candidatePointers.size){candidateDirty=true;return;}
   const pending=!!reading&&!!conversion?.ready&&candidateReading!==reading;
   region.setAttribute('aria-busy',String(pending));
   if(pending){
@@ -211,7 +220,7 @@ function commitCandidate(c,method){
   changed();record('candidate',{before,selected:c,method,after:stateSnapshot()});
 }
 function selectCandidate(c,expectedReading){
-  if(expectedReading!==reading||(conversion?.ready&&candidateReading!==reading)||!candidates().some(x=>x.text===c.text&&x.consume===c.consume)){record('candidate-stale-rejected',{expectedReading,reading,selected:c});return;}
+  if(pendingConfirm||expectedReading!==reading||(conversion?.ready&&candidateReading!==reading)||!candidates().some(x=>x.text===c.text&&x.consume===c.consume)){record('candidate-stale-rejected',{expectedReading,reading,selected:c});return;}
   commitCandidate(c,'tap');render();
 }
 function cycleCandidate(){
@@ -223,17 +232,38 @@ function cycleCandidate(){
   selection=(selection+1)%list.length;editRevision++;
   record('candidate-cycle',{reading,index:selection,selected:list[selection]});
 }
-function commitKana(){
+function confirmKana(){
   const c=selected();
-  if(c)commitCandidate(c,'confirm');
+  if(c){commitCandidate(c,'confirm');return;}
   if(reading){replaceCommitted(reading);reading='';readingCaret=0;changed();}
+}
+function commitKana(){
+  confirmKana();
+  if(reading){replaceCommitted(reading);reading='';readingCaret=0;changed();}
+}
+// A conversion-key press queued while Mozc is pending must not be lost if
+// Enter follows immediately. Preserve subsequent key actions in order until
+// the requested result arrives; bound the wait and record explicit fallback.
+function beginPendingConfirm(){
+  const transaction={reading,actions:[],timer:null};
+  pendingConfirm=transaction;
+  transaction.timer=setTimeout(()=>{if(pendingConfirm===transaction)finishPendingConfirm('timeout');},300);
+  record('confirm-pending',{reading,queuedCycles});
+}
+function finishPendingConfirm(outcome){
+  const p=pendingConfirm;if(!p)return;
+  clearTimeout(p.timer);pendingConfirm=null;
+  const before=stateSnapshot();
+  confirmKana();record('confirm-resolved',{outcome,before,after:stateSnapshot(),deferredBatches:p.actions.length});
+  for(const actions of p.actions){const before=stateSnapshot();const unsupported=applyActions(actions);record('deferred-actions',{actions,unsupported,before,after:stateSnapshot()});}
+  render();
 }
 function insertText(t){
   for(const ch of t){
     if(ch===' '){cycleCandidate();continue;}
-    if(ch==='\n'&&reading){commitKana();continue;}
+    if(ch==='\n'&&reading){confirmKana();continue;}
     if(/[ぁ-ゖー]/.test(ch)){
-      if(selected())commitKana();
+      if(selected())confirmKana();
       if(!reading&&anchor!==null)replaceCommitted('');
       changed();insertReading(ch);
     }else{commitKana();changed();replaceCommitted(ch);}
@@ -275,15 +305,21 @@ function transform(tableID){
   if(reading){reading=updated;readingCaret=i+value.length;}else{committed=updated;caret=i+value.length;}
 }
 function applyActions(actions){
+  if(pendingConfirm){pendingConfirm.actions.push(actions);return [];}
   const unsupported=[];
-  for(const a of actions){
+  for(const [index,a] of actions.entries()){
     const v=a.arguments||{};
     switch(a.actionID){
-      case 'text.insert':case 'text.directInsert':if(typeof v.text?.base==='string')insertText(v.text.base);break;
+      case 'text.insert':{
+        const t=v.text?.base;
+        if(t==='\n'&&reading&&queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)pendingConfirm.actions.push(actions.slice(index+1));return unsupported;}
+        if(typeof t==='string')insertText(t);break;
+      }
+      case 'text.directInsert':if(typeof v.text?.base==='string'){commitKana();replaceCommitted(v.text.base);changed();}break;
       case 'edit.delete':deleteText(v.count);break;
       case 'cursor.move':moveCaret(v.offset);break;
       case 'text.transform':transform(v.table);break;
-      case 'conversion.commit':commitKana();break;
+      case 'conversion.commit':if(queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)pendingConfirm.actions.push(actions.slice(index+1));return unsupported;}confirmKana();break;
       case 'layer.set':pendingLayer=v.layer;break;
       case 'layer.push':layerStack.push(layer);pendingLayer=v.layer;break;
       case 'layer.pop':pendingLayer=layerStack.pop()||'layer.ja';break;
@@ -391,9 +427,10 @@ function down(e,b,entry,hitSource='key'){
 function sample(a,e){
   const p=point(e);record('move',{contactId:a.id,point:p});a.last=p;
   const ms=Math.max(a.lastReplay,Math.round(p.eventMs-a.start.eventMs));
-  if(a.events.length<240){
-    a.events.push({kind:'move',x:p.x-a.start.x,y:p.y-a.start.y,atMs:ms});a.lastReplay=ms;
-  }
+  const event={kind:'move',x:p.x-a.start.x,y:p.y-a.start.y,atMs:ms};
+  if(a.events.length<240)a.events.push(event);
+  else{a.events[239]=event;a.replayDropped=(a.replayDropped||0)+1;}
+  a.lastReplay=ms;
 }
 function move(e){
   const a=active.get(e.pointerId);if(!a)return;e.preventDefault();
@@ -401,10 +438,10 @@ function move(e){
   for(const p of coalesced.length?coalesced:[e])sample(a,p);
   queueHint(a);
 }
-function finish(e,cancel){
+function finish(e,cancel,reason=null){
   const a=active.get(e.pointerId);if(!a)return;e.preventDefault();
-  const p=point(e),ms=Math.max(a.lastReplay,Math.round(p.eventMs-a.start.eventMs),0);
-  record(cancel?'cancel':'up',{contactId:a.id,point:p,otherContacts:[...active.values()].filter(x=>x!==a).map(x=>x.id)});
+  const p=reason?{...a.last,eventMs:now()}:point(e),ms=Math.max(a.lastReplay,Math.round(p.eventMs-a.start.eventMs),0);
+  record(cancel?'cancel':'up',{contactId:a.id,point:p,reason,otherContacts:[...active.values()].filter(x=>x!==a).map(x=>x.id)});
   active.delete(e.pointerId);clearTimeout(a.initialHint);clearTimeout(a.holdHint);cancelAnimationFrame(a.hintFrame||0);a.popup?.remove();if(![...active.values()].some(x=>x.b===a.b))a.b.classList.remove('pressed');
   if(!cancel&&(p.x!==a.start.x||p.y!==a.start.y||a.events.length)){
     a.events.push({kind:'move',x:p.x-a.start.x,y:p.y-a.start.y,atMs:ms});
@@ -417,7 +454,7 @@ function finish(e,cancel){
     const r=JSON.parse(core.trace_profile(source,JSON.stringify(script)));if(!r.ok)throw Error(r.error);
     const last=r.trace.samples.at(-1),actions=last.dispatchedActions||[];
     const unsupported=!cancel&&last.terminal==='Committed'?applyActions(actions):[];
-    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:last.candidateEntryId,actions,unsupported,replay:script,before,after:stateSnapshot()});
+    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:last.candidateEntryId,actions,unsupported,replay:script,replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,before,after:stateSnapshot()});
     if(unsupported.length)$('status').textContent='未対応操作：'+unsupported.join('、');
     else $('status').textContent='入力可能 · 通常フリック計測';
     if(!active.size&&pendingLayer){const next=pendingLayer;pendingLayer=null;showLayer(next);}
@@ -449,15 +486,19 @@ window.addEventListener('pointermove',move,{passive:false});
 window.addEventListener('pointerup',e=>finish(e,false),{passive:false});
 window.addEventListener('pointercancel',e=>finish(e,true),{passive:false});
 document.addEventListener('pointerdown',e=>{if(e.target.closest('#candidates button')){
-  candidatePointer=e.pointerId;record('candidate-down',{point:point(e),label:e.target.textContent});
+  const b=e.target.closest('#candidates button');candidatePointers.set(e.pointerId,{label:b.textContent});record('candidate-down',{point:point(e),label:b.textContent});
 }},true);
 function releaseCandidatePointer(e){
-  if(candidatePointer!==e.pointerId)return;
-  record('candidate-'+(e.type==='pointercancel'?'cancel':'up'),{point:point(e),label:e.target.textContent});
-  setTimeout(()=>{if(candidatePointer===e.pointerId){candidatePointer=null;if(candidateDirty){candidateDirty=false;renderCandidates();}}},0);
+  const token=candidatePointers.get(e.pointerId);if(!token)return;
+  record('candidate-'+(e.type==='pointercancel'?'cancel':'up'),{point:point(e),label:token.label});
+  setTimeout(()=>{if(candidatePointers.get(e.pointerId)===token){candidatePointers.delete(e.pointerId);if(!candidatePointers.size&&candidateDirty){candidateDirty=false;renderCandidates();}}},0);
 }
 document.addEventListener('pointerup',releaseCandidatePointer,true);
 document.addEventListener('pointercancel',releaseCandidatePointer,true);
+function cancelAll(reason){for(const pointerId of [...active.keys()])finish({pointerId,preventDefault(){}},true,reason);candidatePointers.clear();if(candidateDirty){candidateDirty=false;renderCandidates();}}
+window.addEventListener('blur',()=>cancelAll('window-blur'));
+window.addEventListener('pagehide',()=>cancelAll('pagehide'));
+document.addEventListener('visibilitychange',()=>{if(document.hidden)cancelAll('hidden');});
 $('output').addEventListener('pointerup',outputTap);
 $('cursor-left').addEventListener('click',()=>{moveCaret(-1);render();});
 $('cursor-right').addEventListener('click',()=>{moveCaret(1);render();});
@@ -479,12 +520,12 @@ for(const [id,property] of [['key-height','heightScale'],['key-bottom','bottomSc
 }
 $('export').addEventListener('click',()=>{
   record('export',{activeContacts:[...active.values()].map(x=>x.id)});
-  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
+  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',hostRevision:'integrity-audit-v1',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
   const url=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='flick-log-'+startISO.replace(/[:.]/g,'-')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 });
 $('reset').addEventListener('click',()=>{
-  if(active.size||!confirm('入力と未保存のログを消して、新しい計測を始めますか？'))return;
+  if(active.size||pendingConfirm||!confirm('入力と未保存のログを消して、新しい計測を始めますか？'))return;
   committed='';reading='';caret=0;readingCaret=0;anchor=null;changed();requestedReading=null;candidateReading='';converted=[];conversionGeneration++;clearTimeout(conversionTimer);records=[];contacts=0;dropped=0;seq=0;sessionStart=performance.now();startISO=new Date().toISOString();layerStack=[];pendingLayer=null;showLayer('layer.ja');render();
 });
 async function boot(){
