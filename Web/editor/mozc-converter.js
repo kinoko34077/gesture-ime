@@ -36,17 +36,22 @@ export class MozcConverter {
       const p=this.pending.get(m.id);if(!p)return;
       this.pending.delete(m.id);clearTimeout(p.timer);
       if(m.error){p.reject(new Error(m.error));return;}
-      p.resolve(toCandidates(p.reading,m.segments));
+      if(p.type==='reconvert'){
+        const reading=Array.isArray(m.segments)?m.segments.map(s=>s.key).join(''):'';
+        p.resolve({reading,candidates:toCandidates(reading,m.segments)});
+      }else p.resolve(toCandidates(p.reading,m.segments));
     }
   }
-  convert(reading){
+  convert(reading){return this.request('convert',reading);}
+  reconvert(text){return this.request('reconvert',text);}
+  request(type,reading){
     if(!this.ready)return Promise.reject(new Error('Mozc未初期化'));
-    if(!reading||reading.length>256)return Promise.resolve([]);
+    if(!reading||reading.length>256)return Promise.resolve(type==='reconvert'?null:[]);
     const id=++this.nextId;
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{this.pending.delete(id);reject(new Error('変換タイムアウト'));},10000);
-      this.pending.set(id,{resolve,reject,timer,reading});
-      this.worker.postMessage({type:'convert',id,kana:reading,maxCands:24});
+      this.pending.set(id,{resolve,reject,timer,reading,type});
+      this.worker.postMessage(type==='reconvert'?{type,id,surface:reading,maxCands:24}:{type,id,kana:reading,maxCands:24});
     });
   }
 }

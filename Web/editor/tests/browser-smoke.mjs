@@ -835,6 +835,47 @@ try {
     assert.equal(data.final.committed,prefix+'食べました今日は');
     assert.ok(data.dictionarySource.includes('Mozc'));
     assert.ok(data.records.some(r=>r.kind==='candidates-presented'&&r.reading==='たべました'&&r.candidates.some(c=>c.text==='食べました'&&c.source==='mozc')));
+    // #279: stable bottom keyboard, candidate cycle, text insertion and live Stage hints.
+    const box=await logger.locator('#board').boundingBox();
+    assert.ok(box.y+box.height>820,'keyboard must sit near viewport bottom');
+    await key('kana.a').tap();await flick('kana.a',-1,0);
+    await logger.locator('[data-candidate="愛"]').first().waitFor({timeout:20000});
+    const first=await logger.locator('#candidates button').first().getAttribute('data-candidate');
+    await key('text.space').tap();
+    assert.equal(await logger.locator('.candidate-selected').getAttribute('data-candidate'),first);
+    const second=await logger.locator('#candidates button').nth(1).getAttribute('data-candidate');
+    await key('text.space').tap();
+    assert.equal(await logger.locator('.candidate-selected').getAttribute('data-candidate'),second);
+    await key('text.enter').tap();
+    assert.equal(await logger.locator('#reading').innerText(),'');
+    // Actual Mozc reverse conversion, preserving the previously committed text.
+    await key('kana.a').tap();await flick('kana.a',-1,0);
+    await logger.locator('[data-candidate="愛"]').first().click({timeout:20000});
+    const original=await logger.locator('#committed').innerText();
+    await logger.locator('#select-range').click();await logger.locator('#cursor-left').click();
+    await logger.locator('#reconvert').click();
+    await logger.waitForFunction(()=>document.querySelector('#reading')?.textContent.length>0);
+    await logger.locator('[data-candidate="愛"]').first().click({timeout:20000});
+    assert.equal(await logger.locator('#committed').innerText(),original);
+    // Cursor and insertion preserve the suffix.
+    const whole=await logger.locator('#committed').innerText();
+    await logger.locator('#cursor-left').click();await key('kana.a').tap();await key('text.enter').tap();
+    assert.equal(await logger.locator('#output').innerText(),whole.slice(0,-1)+'あ'+whole.slice(-1));
+    // Conventional punctuation directions; actual canonical outcome.
+    await key('punctuation').tap();await flick('punctuation',-1,0);
+    assert.ok((await logger.locator('#output').innerText()).includes('、。'));
+    await key('mode.numbers').tap();
+    assert.equal(await key('num.1').locator('.sub-legend').count(),1);
+    assert.equal(await key('num.1').locator('.guide').count(),0);
+    await key('mode.symbols').tap();
+    const arrow=await key('sym.arrow').boundingBox();
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(arrow,11)]});
+    await logger.locator('.flick-hint[data-board-id="board.symbols.sym.arrow.flick"]').waitFor();
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(arrow,11,arrow.width*.85,-arrow.height*.85)]});
+    await logger.locator('.flick-hint[data-board-id="board.symbols.sym.arrow.stage2"]').waitFor({timeout:5000});
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+    assert.equal(await logger.locator('.flick-hint').count(),0);
+    console.log('#279 flick logger: bottom layout, candidate cycle, cursor insertion/reconversion, punctuation, numeric legends, second-stage hints PASS');
     console.log('#275 flick logger: Wasm cardinal/tap, two-contact overlap, dictionary selection, correction, JSON download PASS');
   } finally { await loggerContext.close(); }
 
