@@ -7,6 +7,9 @@ const MAX_POINTS = 100000;
 const REFERENCE=Object.freeze({width:710,boardHeight:375,bottom:143,columnGap:10,rowGap:9,candidateHeight:73});
 const calibration={heightScale:1,bottomScale:1,thresholdPx:25};
 const HINT_DELAY_MS=90;
+const DELETE_BOUNDARY=/[、。！？!?…\n\r]/u;
+const isSymbol=t=>/^[\p{P}\p{S}]+$/u.test(t);
+let outputDrag=null;
 import {MozcConverter, MOZC_SOURCE} from './mozc-converter.js';
 const active = new Map();
 let core, source, profile, surface, layers, layer, pendingLayer, layerStack = [], cols, rows;
@@ -63,20 +66,28 @@ function renderText(){
   const output=$('output'),target=output.querySelector('.text-caret,mark');
   if(target){const box=output.getBoundingClientRect(),r=target.getBoundingClientRect();if(r.top<box.top+6)output.scrollTop+=r.top-box.top-6;else if(r.bottom>box.bottom-6)output.scrollTop+=r.bottom-box.bottom+6;}
 }
-function outputTap(e){
-  if(e.button!==0)return;
+function outputTap(e,method='text-tap'){
+  if(e.button!==0&&!outputDrag)return;
   if(pendingConfirm)return;
-  const el=e.target.closest('#committed,#reading,#suffix');if(!el)return;
+  const output=$('output');
   const pos=document.caretPositionFromPoint?.(e.clientX,e.clientY);
   const r=pos?null:document.caretRangeFromPoint?.(e.clientX,e.clientY);
   const node=pos?.offsetNode||r?.startContainer,offset=pos?.offset??r?.startOffset;
-  if(!node||!el.contains(node))return;
+  if(!node||!output.contains(node))return;
+  const el=(node.nodeType===Node.ELEMENT_NODE?node:node.parentElement)?.closest('#committed,#reading,#suffix');if(!el)return;
   const local=document.createRange();local.selectNodeContents(el);local.setEnd(node,offset);
   const i=local.toString().length,before=stateSnapshot();
   if(el.id==='reading'&&reading){const c=selected();const mapped=c?(i<=c.text.length?c.consume:c.consume+i-c.text.length):i;clearSelection();readingCaret=snap(reading,mapped);}
   else if(!reading){const [lo,hi]=range();caret=snap(committed,Math.min(committed.length,(el.id==='suffix'?(lo!==hi?hi:caret):0)+i));}
-  else return; // keep unconfirmed text when editing; confirm first to move outside.
-  editRevision++;record('cursor',{method:'text-tap',before,after:stateSnapshot()});render();
+  else{
+    // An explicit caret move outside the preedit is a request to leave it,
+    // not a side effect of punctuation or a mode change. Preserve every character.
+    const oldCaret=caret,raw=reading.length,candidate=selected(),shown=candidate?candidate.text.length+raw-candidate.consume:raw;
+    const target=el.id==='suffix'?oldCaret+shown+i:i;
+    commitKana();caret=snap(committed,Math.min(target,committed.length));anchor=null;
+    record('composition-exit',{reason:'explicit-caret-move',before,after:stateSnapshot()});
+  }
+  editRevision++;record('cursor',{method,before,after:stateSnapshot()});render();
 }
 
 function stamp(e) {
@@ -267,8 +278,24 @@ function insertText(t){
       if(selected())confirmKana();
       if(!reading&&anchor!==null)replaceCommitted('');
       changed();insertReading(ch);
-    }else{commitKana();changed();replaceCommitted(ch);}
+    }else if(reading&&isSymbol(ch)){changed();insertReading(ch);}
+    else{commitKana();changed();replaceCommitted(ch);}
   }
+}
+function deleteToBoundary(){
+  const before=stateSnapshot();changed();
+  if(!reading&&anchor!==null&&anchor!==caret)replaceCommitted('');
+  else{
+    const t=reading||committed,i=reading?readingCaret:caret;
+    let from=i;
+    // Delete back to the nearest preceding punctuation or newline, retaining it.
+    // If immediately after a boundary, delete that boundary, then the previous run.
+    if(from>0&&DELETE_BOUNDARY.test(t.slice(prev(t,from),from)))from=prev(t,from);
+    while(from>0&&!DELETE_BOUNDARY.test(t.slice(prev(t,from),from)))from=prev(t,from);
+    const updated=t.slice(0,from)+t.slice(i);
+    if(reading){reading=updated;readingCaret=from;}else{committed=updated;caret=from;anchor=null;}
+  }
+  record('delete-boundary',{before,after:stateSnapshot()});
 }
 function deleteText(count){
   changed();
@@ -316,7 +343,8 @@ function applyActions(actions){
         if(t==='\n'&&reading&&queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)pendingConfirm.actions.push(actions.slice(index+1));return unsupported;}
         if(typeof t==='string')insertText(t);break;
       }
-      case 'text.directInsert':if(typeof v.text?.base==='string'){commitKana();replaceCommitted(v.text.base);changed();}break;
+      case 'text.directInsert':if(typeof v.text?.base==='string'){if(reading&&isSymbol(v.text.base)&&!layer.startsWith('layer.utility.')){changed();insertReading(v.text.base);}else{commitKana();replaceCommitted(v.text.base);changed();}}break;
+      case 'logger.deleteBoundary':deleteToBoundary();break;
       case 'edit.delete':deleteText(v.count);break;
       case 'cursor.move':moveCaret(v.offset);break;
       case 'text.transform':transform(v.table);break;
@@ -345,7 +373,7 @@ function showLayer(id){
   board.style.gridTemplateColumns='repeat('+cols+',minmax(0,1fr))';board.style.gridTemplateRows='repeat('+rows+',minmax(0,1fr))';board.replaceChildren();
   for(const e of entries){
     const b=document.createElement('button');b.type='button';b.className='key'+(/^(kana\.(?!transform)|num\.|alpha\.(?!shift)|sym\.|punctuation)/.test(e.id)?'':' utility');
-    b.dataset.entryId=e.id;b.style.gridColumn=(e.rect.x-minX+1)+' / span '+e.rect.width;b.style.gridRow=(e.rect.y-minY+1)+' / span '+e.rect.height;
+    b.dataset.entryId=e.id;if(e.id==='mode.symbols'&&id==='layer.symbols'||e.id==='mode.numbers'&&id==='layer.numbers'||e.id==='mode.alpha'&&id==='layer.ja'||e.id==='mode.hira'&&id==='layer.alpha')b.classList.add('mode-current');b.style.gridColumn=(e.rect.x-minX+1)+' / span '+e.rect.width;b.style.gridRow=(e.rect.y-minY+1)+' / span '+e.rect.height;
     const label=document.createElement('span');label.className='key-label';label.textContent=e.id==='text.enter'?'確定 / 改行':e.id==='text.space'?'変換 / 空白':e.id==='punctuation'?'、。?!':e.text||e.id;b.append(label);
     b.setAttribute('aria-label',e.accessibilityLabel||e.text||e.id);
     const guides=(e.guides||[]).filter(g=>g.label&&Number.isFinite(g.centerX)&&Number.isFinite(g.centerY)&&(g.centerX||g.centerY));
@@ -418,10 +446,11 @@ function down(e,b,entry,hitSource='key'){
   // boundaries are physical rather than distorted by a short/wide key.
   // Keep eight-way, punctuation, utility and staged geometry unchanged.
   const ordinary=layer==='layer.ja'&&/^kana\.(a|ka|sa|ta|na|ha|ma|ya|ra|wa)$/.test(entry.id);
+  const isotropic=ordinary||entry.id==='punctuation'||entry.id==='edit.delete';
   const unit=calibration.thresholdPx/profile.gesturePolicy.initialCellCommitDistance;
-  const replayCell=ordinary?{width:unit,height:unit}:logicalCell;
+  const replayCell=isotropic?{width:unit,height:unit}:logicalCell;
   const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,key,start:p,last:p,lastReplay:0,events:[],cellWidth:replayCell.width,cellHeight:replayCell.height};
-  record('down',{contactId:a.id,entryId:entry.id,layer,point:p,otherContacts:[...active.values()].map(x=>x.id),board:box,key,gridAtom,logicalCell,replayCell,hitSource,thresholdPx:ordinary?calibration.thresholdPx:null});
+  record('down',{contactId:a.id,entryId:entry.id,layer,point:p,otherContacts:[...active.values()].map(x=>x.id),board:box,key,gridAtom,logicalCell,replayCell,hitSource,thresholdPx:isotropic?calibration.thresholdPx:null});
   active.set(e.pointerId,a);b.classList.add('pressed');
   try{b.setPointerCapture(e.pointerId);}catch{}
   a.initialHint=setTimeout(()=>previewContact(a,true),HINT_DELAY_MS);a.holdHint=setTimeout(()=>previewContact(a,true),330);
@@ -455,8 +484,11 @@ function finish(e,cancel,reason=null){
     const script=replayScript(a,a.events);
     const r=JSON.parse(core.trace_profile(source,JSON.stringify(script)));if(!r.ok)throw Error(r.error);
     const last=r.trace.samples.at(-1),actions=last.dispatchedActions||[];
-    const unsupported=!cancel&&last.terminal==='Committed'?applyActions(actions):[];
-    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:last.candidateEntryId,actions,unsupported,replay:script,replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,before,after:stateSnapshot()});
+    // Canonical geometry selects the local boundary-delete endpoint. Keep its
+    // original noop trace separate from the host-specific edit effect.
+    const hostActions=last.currentEndpointEntryId==='logger.delete.w'&&last.terminal==='Committed'?[{actionID:'logger.deleteBoundary',arguments:{}}]:actions;
+    const unsupported=!cancel&&last.terminal==='Committed'?applyActions(hostActions):[];
+    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:last.candidateEntryId,actions,hostActions,unsupported,replay:script,replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,before,after:stateSnapshot()});
     if(unsupported.length)$('status').textContent='未対応操作：'+unsupported.join('、');
     else $('status').textContent='入力可能 · 通常フリック計測';
     flushLayer();
@@ -497,11 +529,17 @@ function releaseCandidatePointer(e){
 }
 document.addEventListener('pointerup',releaseCandidatePointer,true);
 document.addEventListener('pointercancel',releaseCandidatePointer,true);
-function cancelAll(reason){for(const pointerId of [...active.keys()])finish({pointerId,preventDefault(){}},true,reason);for(const [pointerId,token] of candidatePointers)record('candidate-cancel',{pointerId,label:token.label,reason});candidatePointers.clear();if(candidateDirty){candidateDirty=false;renderCandidates();}}
+function cancelAll(reason){outputDrag=null;for(const pointerId of [...active.keys()])finish({pointerId,preventDefault(){}},true,reason);for(const [pointerId,token] of candidatePointers)record('candidate-cancel',{pointerId,label:token.label,reason});candidatePointers.clear();if(candidateDirty){candidateDirty=false;renderCandidates();}}
 window.addEventListener('blur',()=>cancelAll('window-blur'));
 window.addEventListener('pagehide',()=>cancelAll('pagehide'));
 document.addEventListener('visibilitychange',()=>{if(document.hidden)cancelAll('hidden');});
-$('output').addEventListener('pointerup',outputTap);
+$('output').addEventListener('pointerdown',e=>{
+  if(e.button!==0||pendingConfirm||!e.target.closest('.text-caret'))return;
+  outputDrag=e.pointerId;e.preventDefault();try{$('output').setPointerCapture(e.pointerId);}catch{}
+});
+$('output').addEventListener('pointermove',e=>{if(outputDrag===e.pointerId){e.preventDefault();outputTap(e,'caret-drag');}});
+$('output').addEventListener('pointerup',e=>{outputTap(e,outputDrag===e.pointerId?'caret-drag':'text-tap');outputDrag=null;});
+$('output').addEventListener('pointercancel',()=>{outputDrag=null;});
 $('cursor-left').addEventListener('click',()=>{moveCaret(-1);render();});
 $('cursor-right').addEventListener('click',()=>{moveCaret(1);render();});
 $('select-range').addEventListener('click',()=>{
@@ -522,7 +560,7 @@ for(const [id,property] of [['key-height','heightScale'],['key-bottom','bottomSc
 }
 $('export').addEventListener('click',()=>{
   record('export',{activeContacts:[...active.values()].map(x=>x.id),pendingConfirmation:!!pendingConfirm});
-  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',hostRevision:'integrity-audit-v1',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
+  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',hostRevision:'sixth-feedback-v1',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
   const url=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='flick-log-'+startISO.replace(/[:.]/g,'-')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 });
@@ -539,10 +577,30 @@ async function boot(){
     const small=root.entries.find(e=>e.id==='kana.transform'), emoji=root.entries.find(e=>e.id==='utility.open');
     if(!small||!emoji)throw Error('かな盤面の小書き・絵文字キーがありません');
     [small.rect,emoji.rect]=[emoji.rect,small.rect];
-    // Conventional Japanese punctuation in this experiment: center 、 / left 。.
+    // Fixed three mode slots across the reference layouts. Kana/Latin toggle
+    // in row 3; numbers and symbols return to kana there.
+    const mode=(id,y,text,target)=>({id,rect:{x:0,y,width:2,height:2},resolver:{cases:[],default:{presentation:{text:{base:text,transforms:[]}},onRelease:[{actionID:'layer.set',arguments:{layer:target}}]}}});
+    for(const id of ['board.ja.root','board.numbers.root','board.alpha.root','board.symbols.root']){
+      const b=profile.boards.find(b=>b.id===id);
+      b.entries=b.entries.filter(e=>!e.id.startsWith('mode.'));
+      b.entries.push(mode('mode.symbols',0,'記号','layer.symbols'),mode('mode.numbers',2,'123','layer.numbers'),id==='board.ja.root'?mode('mode.alpha',4,'あA','layer.alpha'):mode('mode.hira',4,'あA','layer.ja'));
+    }
+    // User's directional contract: left comma, right period; distinct
+    // second-stage turn down on comma / up on period. No NE dot competing
+    // with long shallow right strokes. This is a provisional local layout,
+    // not a claim about proprietary Simeji thresholds or exact stage UI.
+    const endpoint=(id,x,y,text,actionID='text.insert',args={text:{base:text,transforms:[]}})=>({id,rect:{x,y,width:2,height:2},resolver:{cases:[],default:{presentation:{text:{base:text,transforms:[]}},onRelease:[{actionID,arguments:args}]}}});
+    const transition=(id,x,y,text,target)=>({id,rect:{x,y,width:2,height:2},resolver:{cases:[],default:{presentation:{text:{base:text,transforms:[]}},transition:{targetBoardRef:target,lifetime:'transient'}}}});
     const punct=profile.boards.find(b=>b.id==='board.base.punctuation.flick');
-    const center=punct.entries.find(e=>e.id==='punctuation.tap'),west=punct.entries.find(e=>e.id==='punctuation.w');
-    [center.resolver,west.resolver]=[west.resolver,center.resolver];
+    punct.entries=[endpoint('punctuation.tap',-1,-1,'、'),transition('punctuation.w',-3,-1,'、','board.logger.punct.comma'),endpoint('punctuation.n',-1,-3,'？'),transition('punctuation.e',1,-1,'。','board.logger.punct.period'),endpoint('punctuation.s',-1,1,'・')];
+    profile.boards.push({id:'board.logger.punct.comma',entries:[endpoint('punctuation.comma.center',-1,-1,'、'),endpoint('punctuation.comma.s',-1,1,'…')]},{id:'board.logger.punct.period',entries:[endpoint('punctuation.period.center',-1,-1,'。'),endpoint('punctuation.period.n',-1,-3,'！')]});
+    const deleteBoard={id:'board.logger.delete',entries:[endpoint('logger.delete.center',-1,-1,'⌫','edit.delete',{count:1}),endpoint('logger.delete.w',-3,-1,'一括削除','noop',{})]};
+    const originalDelete=root.entries.find(e=>e.id==='edit.delete').resolver.default;
+    deleteBoard.entries[0].resolver.default.hold=structuredClone(originalDelete.hold);
+    profile.boards.push(deleteBoard);
+    for(const b of profile.boards.filter(b=>['board.ja.root','board.numbers.root','board.alpha.root','board.symbols.root'].includes(b.id))){
+      const entry=b.entries.find(e=>e.id==='edit.delete');entry.resolver.default=transition(entry.id,0,0,'⌫',deleteBoard.id).resolver.default;
+    }
     source=JSON.stringify(profile);
     const result=JSON.parse(core.inspect_profile(source));if(!result.ok)throw Error(result.error);layers=result.profile.layers;
     applyCalibration();showLayer(result.profile.initialLayerId);$('status').textContent='入力可能 · 通常フリック計測';$('reset').disabled=false;render();
