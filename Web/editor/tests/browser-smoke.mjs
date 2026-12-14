@@ -866,7 +866,7 @@ try {
     await logger.locator('#cursor-left').click();await key('kana.a').tap();await key('text.enter').tap();
     assert.equal(await logger.locator('#output').innerText(),whole.slice(0,-1)+'あ'+whole.slice(-1));
     // Conventional punctuation directions; actual canonical outcome.
-    await key('punctuation').tap();await flick('punctuation',-1,0);
+    await flick('punctuation',-1,0);await flick('punctuation',1,0);
     assert.ok((await logger.locator('#output').innerText()).includes('、。'));
     await key('mode.numbers').tap();
     assert.equal(await key('num.1').locator('.sub-legend').count(),1);
@@ -988,6 +988,34 @@ try {
     await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
     assert.equal(await logger.locator('.key.pressed,.flick-hint').count(),0);
     assert.equal(await logger.locator('#reading').innerText(),'な');
+    // Sixth physical feedback: punctuation must NOT commit preedit.
+    await key('text.enter').tap();await logger.locator('#cursor-right').click();
+    await key('kana.a').tap();
+    await gesturePx('punctuation',-55,0);
+    assert.equal(await logger.locator('#reading').innerText(),'あ、');
+    await key('kana.ka').tap();await gesturePx('punctuation',96,-33);
+    assert.equal(await logger.locator('#reading').innerText(),'あ、か。');
+    const punctBox=await key('punctuation').boundingBox();
+    const turn=async(dx,dy)=>{
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(punctBox,16)]});
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(punctBox,16,dx,0)]});
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(punctBox,16,dx,dy)]});
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    };
+    await turn(35,-35);await turn(-35,35);
+    assert.equal(await logger.locator('#reading').innerText(),'あ、か。！…');
+    // Mode positions stable; return to kana in slot 3.
+    const modePositions=async()=>Promise.all(['mode.symbols','mode.numbers'].map(async id=>(await key(id).boundingBox()).y));
+    const modes=await modePositions();await key('mode.numbers').tap();assert.deepEqual(await modePositions(),modes);
+    await key('mode.symbols').tap();assert.deepEqual(await modePositions(),modes);
+    await key('mode.hira').tap();assert.deepEqual(await modePositions(),modes);
+    // Left delete retains the preceding boundary and deletes the current run.
+    await key('kana.na').tap();await key('kana.na').tap();
+    await gesturePx('edit.delete',-100,0);
+    assert.equal(await logger.locator('#reading').innerText(),'あ、か。！…');
+    await key('edit.delete').tap();
+    assert.equal(await logger.locator('#reading').innerText(),'あ、か。！');
+    console.log('#279 sixth feedback: preserved symbol preedit, left/right and staged punctuation, stable mode slots, boundary deletion PASS');
     console.log('#279 host integrity: direct insert, grapheme delete, queued confirm/order, focus cancellation PASS');
     await logger.screenshot({path:join(process.env.RUNNER_TEMP||'.','gesture-ime-flick-reference.png'),fullPage:true});
     console.log('#279 flick logger: reference geometry, adjustable physical threshold, cardinal boundary, gap hit, stable hint/candidate identity, stale rejection, candidate cycle, cursor/reconversion, punctuation, numeric legends, second-stage hints PASS');
