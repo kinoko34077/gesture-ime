@@ -486,7 +486,7 @@ function finish(e,cancel,reason=null){
     const last=r.trace.samples.at(-1),actions=last.dispatchedActions||[];
     // Canonical geometry selects the local boundary-delete endpoint. Keep its
     // original noop trace separate from the host-specific edit effect.
-    const hostActions=last.currentEndpointEntryId==='logger.delete.w'&&last.terminal==='Committed'?[{actionID:'logger.deleteBoundary',arguments:{}}]:actions;
+    const hostActions=r.trace.samples.at(-2)?.currentEndpointEntryId==='logger.delete.w'&&last.terminal==='Committed'?[{actionID:'logger.deleteBoundary',arguments:{}}]:actions;
     const unsupported=!cancel&&last.terminal==='Committed'?applyActions(hostActions):[];
     record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:last.candidateEntryId,actions,hostActions,unsupported,replay:script,replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,before,after:stateSnapshot()});
     if(unsupported.length)$('status').textContent='未対応操作：'+unsupported.join('、');
