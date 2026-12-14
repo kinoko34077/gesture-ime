@@ -13,8 +13,9 @@
 <!-- kinotch-app-icons:end -->
   <link rel="stylesheet" href="./style.css">
   <title>Gesture IME Studio — Web検証</title>
+<style>#input-dialog{position:fixed;inset:0;margin:0;width:100%;max-width:none;height:100dvh;max-height:none;padding:0;border:0;background:#17191d}#input-frame{width:100%;height:100%;border:0;display:block}</style>
 </head>
-<body>
+<body><dialog id="input-dialog" aria-label="Gesture IME 実入力"><iframe id="input-frame" title="Gesture IME 実入力"></iframe></dialog>
   <main id="app" data-workspace="test">
     <header class="app-header">
       <div>
@@ -25,6 +26,7 @@
     </header>
     <p class="notice" role="status"><strong>ブラウザ上の動作検証です。</strong> 実際のiPhone・Androidのキーボードには反映されません。</p>
     <nav class="workspace-modes" role="group" aria-label="画面を切り替える">
+      <button id="mode-input" type="button" class="mode-choice" disabled>実入力</button>
       <button id="mode-test" type="button" class="mode-choice active" aria-pressed="true">⌨ 試す</button>
       <button id="mode-edit" type="button" class="mode-choice" aria-pressed="false">✎ 編集する</button>
     </nav>
@@ -43,6 +45,7 @@
         <button id="redo-edit" type="button" class="action secondary" disabled>やり直す</button>
         <button id="save-local" type="button" class="action" disabled>この端末に保存</button>
         <button id="export-profile" type="button" class="action secondary" disabled>JSONを書き出す</button>
+        <button id="mode-profile-input" type="button" class="action secondary" disabled>編集中Profileで実入力</button>
       </div>
     </section>
     <p class="save-info" id="save-info" role="status">未読込</p>

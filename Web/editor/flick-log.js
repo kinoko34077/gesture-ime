@@ -1,6 +1,13 @@
 // Experiment-only Web host adapter; gesture geometry and judgment remain canonical Rust.
 const $ = id => document.getElementById(id);
 const board = $('board');
+const productMode=new URLSearchParams(location.search).get('mode')==='product';
+let referenceLayout=true,initialLayerId='layer.ja';
+const productProfile=productMode&&parent!==window?new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>reject(Error('StudioからProfileを取得できません')),10000);
+  function receive(e){if(e.origin!==location.origin||e.source!==parent||e.data?.kind!=='gesture-ime.input-profile')return;clearTimeout(timer);window.removeEventListener('message',receive);resolve(e.data);}
+  window.addEventListener('message',receive);parent.postMessage({kind:'gesture-ime.input-ready'},location.origin);
+}):Promise.resolve(null);
 const MAX_POINTS = 100000;
 // Reference: user screenshot 710×1536; kana board y1018–1393, width 710.
 // Geometry and the provisional OSS-inspired threshold are independent parameters.
@@ -61,7 +68,7 @@ function renderText(){
   $('select-range').classList.toggle('selected-control',anchor!==null);
   for(const id of ['cursor-left','cursor-right','select-range'])$(id).disabled=!!pendingConfirm;
   const enter=board.querySelector('[data-entry-id="text.enter"] .key-label'),space=board.querySelector('[data-entry-id="text.space"] .key-label');
-  if(enter)enter.textContent=reading?'確定':'改行';if(space)space.textContent=reading?'変換':'空白';
+  if(referenceLayout){if(enter)enter.textContent=reading?'確定':'改行';if(space)space.textContent=reading?'変換':'空白';}
   $('reconvert').disabled=!!reading||lo===hi||!conversion?.ready||reconverting;
   const output=$('output'),target=output.querySelector('.text-caret,mark');
   if(target){const box=output.getBoundingClientRect(),r=target.getBoundingClientRect();if(r.top<box.top+6)output.scrollTop+=r.top-box.top-6;else if(r.bottom>box.bottom-6)output.scrollTop+=r.bottom-box.bottom+6;}
@@ -95,6 +102,7 @@ function stamp(e) {
   return Number.isFinite(t) ? t - sessionStart : now();
 }
 function record(kind, data = {}) {
+  if(productMode)return;
   if (records.length >= MAX_POINTS) { dropped++; return; }
   records.push({seq: ++seq, kind, observedMs: now(), ...data});
 }
@@ -402,7 +410,7 @@ function showLayer(id,resolved=null){
   for(const e of entries){
     const b=document.createElement('button');b.type='button';b.className='key'+(/^(kana\.(?!transform)|num\.|alpha\.(?!shift)|sym\.|punctuation)/.test(e.id)?'':' utility');
     b.dataset.entryId=e.id;if(e.id==='mode.symbols'&&id==='layer.symbols'||e.id==='mode.numbers'&&id==='layer.numbers'||e.id==='mode.alpha'&&id==='layer.ja'||e.id==='mode.hira'&&id==='layer.alpha')b.classList.add('mode-current');b.style.gridColumn=(e.rect.x-minX+1)+' / span '+e.rect.width;b.style.gridRow=(e.rect.y-minY+1)+' / span '+e.rect.height;
-    const label=document.createElement('span');label.className='key-label';label.textContent=e.id==='text.enter'?'確定 / 改行':e.id==='text.space'?'変換 / 空白':e.id==='punctuation'?'、。?!':e.text||e.id;b.append(label);
+    const label=document.createElement('span');label.className='key-label';label.textContent=referenceLayout?(e.id==='text.enter'?'確定 / 改行':e.id==='text.space'?'変換 / 空白':e.id==='punctuation'?'、。?!':e.text||e.id):e.text||e.id;b.append(label);
     b.setAttribute('aria-label',e.accessibilityLabel||e.text||e.id);
     const guides=(e.guides||[]).filter(g=>g.label&&Number.isFinite(g.centerX)&&Number.isFinite(g.centerY)&&(g.centerX||g.centerY));
     // Kana keeps directional legends; other layers show a compact unordered-by-geometry sublabel row.
@@ -489,7 +497,7 @@ function down(e,b,entry,hitSource='key'){
   // boundaries are physical rather than distorted by a short/wide key.
   // Keep eight-way, punctuation, utility and staged geometry unchanged.
   const ordinary=layer==='layer.ja'&&/^kana\.(a|ka|sa|ta|na|ha|ma|ya|ra|wa)$/.test(entry.id);
-  const isotropic=ordinary||entry.id==='punctuation'||entry.id==='edit.delete';
+  const isotropic=referenceLayout&&(ordinary||entry.id==='punctuation'||entry.id==='edit.delete');
   const unit=calibration.thresholdPx/profile.gesturePolicy.initialCellCommitDistance;
   const replayCell=isotropic?{width:unit,height:unit}:logicalCell;
   const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,key,start:p,last:p,lastReplay:0,events:[],cellWidth:replayCell.width,cellHeight:replayCell.height,runtimeMs:0,actions:[],runtimeDispatches:[],unsupported:[]};
@@ -542,7 +550,7 @@ function processFinish(a,p,ms,cancel,beforeAtRelease){
     const endpoint=a.snapshot?.currentEndpointEntryId;
     runtimeStep(a,cancel?'cancel':'up',0,0,ms);
     const last=a.snapshot;
-    if(!cancel&&last.terminal==='Committed'&&endpoint==='logger.delete.w'){
+    if(referenceLayout&&!cancel&&last.terminal==='Committed'&&endpoint==='logger.delete.w'){
       const effects=[{actionID:'logger.deleteBoundary',arguments:{}}],prior=stateSnapshot();
       const unsupported=applyActions(effects);a.unsupported.push(...unsupported);
       record('runtime-host-effect',{contactId:a.id,endpoint,actions:effects,before:prior,after:stateSnapshot()});
@@ -551,7 +559,7 @@ function processFinish(a,p,ms,cancel,beforeAtRelease){
     const unsupported=a.unsupported;
     record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:endpoint,actions:a.actions,runtimeDispatches:a.runtimeDispatches,unsupported,replay:script,replayMode:'legacy-default-semantics',runtimeMode:'stateful-shared-rust',replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,beforeAtRelease,before,after:stateSnapshot()});
     if(unsupported.length)$('status').textContent='未対応操作：'+unsupported.join('、');
-    else $('status').textContent='入力可能 · 通常フリック計測';
+    else $('status').textContent=productMode?'入力可能 · ブラウザ内入力':'入力可能 · 通常フリック計測';
     flushLayer();
   }catch(err){live.abandon(a.id);record('error',{contactId:a.id,message:String(err.message||err)});$('status').textContent='判定エラー：'+String(err.message||err);flushLayer();}
   render();
@@ -626,13 +634,22 @@ $('export').addEventListener('click',()=>{
   const a=document.createElement('a');a.href=url;a.download='flick-log-'+startISO.replace(/[:.]/g,'-')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 });
 $('reset').addEventListener('click',()=>{
-  if(active.size||pendingConfirm||!confirm('入力と未保存のログを消して、新しい計測を始めますか？'))return;
-  committed='';reading='';caret=0;readingCaret=0;anchor=null;changed();requestedReading=null;candidateReading='';converted=[];conversionGeneration++;clearTimeout(conversionTimer);records=[];contacts=0;dropped=0;seq=0;sessionStart=performance.now();startISO=new Date().toISOString();pendingLayers=[];live.free();live=new core.WebInputRuntime(source);showLayer('layer.ja');render();
+  if(active.size||pendingConfirm||!confirm(productMode?'入力を消しますか？':'入力と未保存のログを消して、新しい計測を始めますか？'))return;
+  committed='';reading='';caret=0;readingCaret=0;anchor=null;changed();requestedReading=null;candidateReading='';converted=[];conversionGeneration++;clearTimeout(conversionTimer);records=[];contacts=0;dropped=0;seq=0;sessionStart=performance.now();startISO=new Date().toISOString();pendingLayers=[];live.free();live=new core.WebInputRuntime(source);showLayer(initialLayerId,JSON.parse(live.layer('set',initialLayerId)));render();
 });
+if(productMode){
+  document.title='Gesture IME — 実入力';$('page-heading').textContent='Gesture IME';$('export').hidden=true;$('stats').hidden=true;$('reset').textContent='入力を消す';$('copy-text').hidden=false;$('log-description').hidden=true;
+  $('back-link').addEventListener('click',e=>{if(parent!==window){e.preventDefault();parent.postMessage({kind:'gesture-ime.input-close'},location.origin);}});
+  $('copy-text').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('output').textContent);$('status').textContent='コピーしました';}catch{ $('status').textContent='コピー出来ません。入力欄を長押しして選択してください。';}});
+}
 async function boot(){
   try{
     core=await import('./wasm/gesture_ime_core_web.js');await core.default(new URL('./wasm/gesture_ime_core_web_bg.wasm',import.meta.url));
-    const res=await fetch('./default-ja.json');if(!res.ok)throw Error('Profile '+res.status);profile=JSON.parse(await res.text());
+    const handoff=await productProfile;
+    referenceLayout=!handoff||handoff.reference===true;
+    if(handoff&&!referenceLayout){if(typeof handoff.profileJSON!=='string'||handoff.profileJSON.length>2000000)throw Error('Profile受渡し形式が不正');profile=JSON.parse(handoff.profileJSON);}
+    else{const res=await fetch('./default-ja.json');if(!res.ok)throw Error('Profile '+res.status);profile=JSON.parse(await res.text());}
+    if(referenceLayout){
     // Only the experiment uses the standard bottom-row positions; the editor/native Profile stays unchanged.
     const root=profile.boards.find(b=>b.id==='board.ja.root');
     const small=root.entries.find(e=>e.id==='kana.transform'), emoji=root.entries.find(e=>e.id==='utility.open');
@@ -662,10 +679,12 @@ async function boot(){
     for(const b of profile.boards.filter(b=>['board.ja.root','board.numbers.root','board.alpha.root','board.symbols.root'].includes(b.id))){
       const entry=b.entries.find(e=>e.id==='edit.delete');entry.resolver.default=transition(entry.id,0,0,'⌫',deleteBoard.id).resolver.default;
     }
+    }
     source=JSON.stringify(profile);
     const result=JSON.parse(core.inspect_profile(source));if(!result.ok)throw Error(result.error);layers=result.profile.layers;
     live=new core.WebInputRuntime(source);
-    applyCalibration();showLayer(result.profile.initialLayerId);$('status').textContent='入力可能 · 通常フリック計測';$('reset').disabled=false;render();
+    initialLayerId=!referenceLayout&&layers.some(l=>l.id===handoff?.layerId)?handoff.layerId:result.profile.initialLayerId;
+    applyCalibration();showLayer(initialLayerId,JSON.parse(live.layer('set',initialLayerId)));$('status').textContent=productMode?'入力可能 · ブラウザ内入力':'入力可能 · 通常フリック計測';$('reset').disabled=false;render();
     loadConversion();
   }catch(e){$('status').textContent='初期化失敗：'+String(e.message||e);core=null;}
 }

@@ -1063,6 +1063,31 @@ try {
     console.log('#275 flick logger: Wasm cardinal/tap, two-contact overlap, dictionary selection, correction, JSON download PASS');
   } finally { await loggerContext.close(); }
 
+  // Main PWA product route uses the same stateful input host without log
+  // collection. Exact editor Profile handoff preserves unsaved editor state.
+  const productContext=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:'block'});
+  try{
+    const product=await productContext.newPage();product.on('pageerror',error=>errors.push(String(error)));
+    await product.goto('http://127.0.0.1:8765/');
+    await product.locator('#mode-input').waitFor();await product.locator('#mode-input').click({timeout:25000});
+    const frame=product.frameLocator('#input-frame');
+    await frame.locator('[data-entry-id="kana.a"]').waitFor({timeout:25000});
+    assert.equal(await frame.locator('#export').isVisible(),false);
+    assert.equal(await frame.locator('#copy-text').isVisible(),true);
+    await frame.locator('[data-entry-id="kana.a"]').tap();
+    assert.equal(await frame.locator('#output').innerText(),'あ');
+    await frame.locator('#back-link').click();assert.equal(await product.locator('#input-dialog').isVisible(),false);
+    await product.locator('#mode-edit').click();
+    await product.locator('[data-entry-id="kana.a"]').click();
+    await product.locator('#entry-text').fill('編集中');
+    await product.locator('#apply-key-text').click();
+    await product.locator('#mode-profile-input').click();
+    await frame.locator('[data-entry-id="kana.a"]').waitFor({timeout:25000});
+    assert.equal(await frame.locator('[data-entry-id="kana.a"] .key-label').innerText(),'編集中');
+    await frame.locator('#back-link').click();
+    assert.equal(await product.locator('[data-entry-id="kana.a"] .key-label').innerText(),'編集中');
+    console.log('#205 PWA real input: shared stateful host, reference and exact unsaved Profile, no measurement log PASS');
+  }finally{await productContext.close();}
   if (errors.length) throw new Error('browser pageerror: ' + errors.join('; '));
 
   await page.screenshot({path: join(process.env.RUNNER_TEMP || '.', 'gesture-ime-mobile-smoke.png'), fullPage: true});
