@@ -878,7 +878,7 @@ try {
     await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(arrow,11,arrow.width*.85,-arrow.height*.85)]});
     await logger.locator('.flick-hint[data-board-id="board.symbols.sym.arrow.stage2"]').waitFor({timeout:5000});
     await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
-    assert.equal(await logger.locator('.flick-hint').count(),0);
+    await logger.waitForFunction(()=>document.querySelectorAll('.flick-hint').length===0,null,{timeout:2000});
     // Return to kana from symbol layer; prove physical 25px threshold,
     // short movement tap, 45-degree boundary, spacing hit area and fast-tap hint.
     await key('mode.hira').tap();
@@ -935,7 +935,7 @@ try {
     await logger.waitForFunction(()=>document.querySelector('.hint-active')?.dataset.entryId==='kana.a.w');
     assert.equal(await logger.evaluate(()=>window.__hintCell===document.querySelector('.flick-hint .hint-cell')),true);
     await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
-    assert.equal(await logger.locator('.flick-hint').count(),0);
+    await logger.waitForFunction(()=>document.querySelectorAll('.flick-hint').length===0,null,{timeout:2000});
     // Actual calibrated threshold is independent of key height.
     await logger.evaluate(()=>{const r=document.getElementById('flick-threshold');r.value='30';r.dispatchEvent(new Event('change'));});
     await gesturePx('kana.na',0,-29);
