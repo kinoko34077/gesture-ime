@@ -1015,6 +1015,28 @@ try {
     assert.equal(await logger.locator('#reading').innerText(),'あ、か。！…');
     await key('edit.delete').tap();
     assert.equal(await logger.locator('#reading').innerText(),'あ、か。！');
+    // Preserve a selected conversion surface when adding a symbol, with no
+    // committed prefix change until explicit confirmation.
+    await key('text.enter').tap();await logger.locator('#cursor-right').click();
+    await key('kana.a').tap();await flick('kana.a',-1,0);
+    await logger.locator('[data-candidate="愛"]').first().waitFor({timeout:20000});
+    await key('text.space').tap();
+    const chosen=await logger.locator('#reading').innerText(),committedBeforeSymbol=await logger.locator('#committed').innerText();
+    await gesturePx('punctuation',55,0);
+    assert.equal(await logger.locator('#reading').innerText(),chosen+'。');
+    assert.equal(await logger.locator('#committed').innerText(),committedBeforeSymbol);
+    await logger.waitForFunction(()=>document.querySelector('#candidates')?.getAttribute('aria-busy')==='false');
+    assert.equal(await logger.locator('#reading').innerText(),chosen+'。');
+    await key('text.enter').tap();
+    assert.ok((await output()).endsWith(chosen+'。'));
+    // Two immediate Enter actions: first confirms pending conversion, second
+    // resolves in the new context and inserts a newline.
+    await logger.evaluate(()=>{
+      function tap(id,pointerId,dx=0){const b=document.querySelector('[data-entry-id="'+id+'"]'),r=b.getBoundingClientRect(),args={bubbles:true,cancelable:true,pointerId,pointerType:'touch',button:0,clientX:r.x+r.width/2,clientY:r.y+r.height/2};b.dispatchEvent(new PointerEvent('pointerdown',args));b.dispatchEvent(new PointerEvent('pointerup',{...args,clientX:args.clientX+dx}));}
+      tap('kana.a',111);tap('kana.a',112,-45);tap('text.space',113);tap('text.enter',114);tap('text.enter',115);tap('kana.na',116);
+    });
+    await logger.waitForFunction(()=>document.querySelector('#reading')?.textContent==='な');
+    assert.ok((await output()).endsWith(bestAi+'\nな'));
     // #283 real shared state: one-shot upper, caps, and hold before release.
     await key('text.enter').tap();await logger.locator('#cursor-right').click();
     await key('mode.alpha').tap();

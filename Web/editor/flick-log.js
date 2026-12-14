@@ -16,7 +16,7 @@ let core, live, source, profile, surface, layers, layer, cols, rows;
 let pendingLayers=[];
 let committed = '', reading = '', records = [], dropped = 0, contacts = 0, seq = 0, sessionStart = performance.now(), startISO = new Date().toISOString(), dictSource = null;
 let caret=0, readingCaret=0, anchor=null, selection=-1, queuedCycles=0, candidateSignature='', candidatePointers=new Map(), candidateDirty=false;
-let pendingConfirm=null;
+let pendingConfirm=null,draining=false,retainedCandidate=null;
 let editRevision=0, reconverting=false;
 let conversion = null, candidateReading = '', converted = [], requestedReading = null, conversionTimer = null, conversionBusy = false, conversionGeneration = 0;
 const now = () => performance.now() - sessionStart;
@@ -27,11 +27,11 @@ function boundaries(s){return segmenter?[...segmenter.segment(s)].map(x=>x.index
 const prev=(s,i)=>{const b=boundaries(s);for(let j=b.length-1;j>=0;j--)if(b[j]<i)return b[j];return 0;};
 const next=(s,i)=>boundaries(s).find(x=>x>i)??s.length;
 const snap=(s,i)=>boundaries(s).reduce((a,b)=>Math.abs(b-i)<Math.abs(a-i)?b:a,0);
-function clearSelection(){selection=-1;queuedCycles=0;}
+function clearSelection(){selection=-1;queuedCycles=0;retainedCandidate=null;}
 function changed(){editRevision++;clearSelection();}
 function replaceCommitted(t){const [lo,hi]=range();committed=committed.slice(0,lo)+t+committed.slice(hi);caret=lo+t.length;anchor=null;}
 function insertReading(t){reading=reading.slice(0,readingCaret)+t+reading.slice(readingCaret);readingCaret+=t.length;}
-function selected(){return candidates()[selection]||null;}
+function selected(){return candidates()[selection]||(retainedCandidate?.reading===reading?retainedCandidate.candidate:null);}
 function moveCaret(offset){
   const before=stateSnapshot();
   clearSelection();editRevision++;
@@ -131,7 +131,8 @@ function kanaCandidates() {
 function candidates() {
   if (!reading) return [];
   const seen = new Set();
-  return [...(candidateReading===reading?converted:[]),...kanaCandidates()].filter(c=>{
+  const retained=retainedCandidate?.reading===reading?[retainedCandidate.candidate]:[];
+  return [...retained,...(candidateReading===reading?converted:[]),...kanaCandidates()].filter(c=>{
     const key=JSON.stringify([c.text,c.consume]);if(seen.has(key))return false;seen.add(key);return true;
   });
 }
@@ -152,12 +153,13 @@ async function requestConversion(generation) {
     const result=await conversion.convert(input);
     if(generation!==conversionGeneration||reading!==input)return;
     converted=result;candidateReading=input;
-    if(queuedCycles){const count=candidates().length;selection=count?(queuedCycles-1)%count:-1;queuedCycles=0;}
+    if(retainedCandidate?.reading===reading)selection=0;
+    if(queuedCycles){const count=candidates().length;selection=count?(selection+queuedCycles)%count:-1;queuedCycles=0;}
     record('candidates-presented',{reading:input,candidates:candidates(),elapsedMs:now()-start,engine:dictSource});
     if(pendingConfirm&&pendingConfirm.reading===input)finishPendingConfirm('converted');
     renderText();renderCandidates();
   } catch(e) {
-    if(generation===conversionGeneration){$('dictionary-status').textContent='Mozc変換エラー：'+String(e.message||e);candidateReading=input;converted=[];if(pendingConfirm)finishPendingConfirm('fallback');renderText();renderCandidates();}
+    if(generation===conversionGeneration){$('dictionary-status').textContent='Mozc変換エラー：'+String(e.message||e);candidateReading=input;converted=[];if(retainedCandidate?.reading===reading)selection=0;if(pendingConfirm)finishPendingConfirm('fallback');renderText();renderCandidates();}
   } finally {
     conversionBusy=false;
     if(generation!==conversionGeneration&&reading&&conversion?.ready)requestConversion(conversionGeneration);
@@ -257,7 +259,7 @@ function commitKana(){
 // Enter follows immediately. Preserve subsequent key actions in order until
 // the requested result arrives; bound the wait and record explicit fallback.
 function beginPendingConfirm(){
-  const transaction={reading,actions:[],timer:null};
+  const transaction={reading,queue:[],timer:null};
   pendingConfirm=transaction;
   transaction.timer=setTimeout(()=>{if(pendingConfirm===transaction)finishPendingConfirm('timeout');},300);
   record('confirm-pending',{reading,queuedCycles});
@@ -266,9 +268,20 @@ function finishPendingConfirm(outcome){
   const p=pendingConfirm;if(!p)return;
   clearTimeout(p.timer);pendingConfirm=null;
   const before=stateSnapshot();
-  confirmKana();record('confirm-resolved',{outcome,before,after:stateSnapshot(),deferredBatches:p.actions.length});
-  for(const actions of p.actions){const before=stateSnapshot();const unsupported=applyActions(actions);record('deferred-actions',{actions,unsupported,before,after:stateSnapshot(),stillDeferred:!!pendingConfirm});}
-  flushLayer();render();
+  confirmKana();record('confirm-resolved',{outcome,before,after:stateSnapshot(),deferredBatches:p.queue.length});
+  draining=true;
+  try{for(const op of p.queue){if(pendingConfirm)pendingConfirm.queue.push(op);else op();}}
+  finally{draining=false;flushLayer();render();}
+}
+function appendSymbol(t){
+  const old=reading,c=selected(),position=readingCaret;
+  changed();insertReading(t);
+  // Preserve a selected conversion without committing it. Insertion in the
+  // converted prefix itself invalidates the choice; insertion after it does not.
+  if(c&&position>=c.consume){
+    const candidate=position===old.length&&c.consume===old.length?{text:c.text+t,consume:reading.length,source:'retained'}:{...c,source:'retained'};
+    retainedCandidate={reading,candidate};selection=0;
+  }
 }
 function insertText(t){
   for(const ch of t){
@@ -278,7 +291,7 @@ function insertText(t){
       if(selected())confirmKana();
       if(!reading&&anchor!==null)replaceCommitted('');
       changed();insertReading(ch);
-    }else if(reading&&isSymbol(ch)){changed();insertReading(ch);}
+    }else if(reading&&isSymbol(ch)){appendSymbol(ch);}
     else{commitKana();changed();replaceCommitted(ch);}
   }
 }
@@ -338,24 +351,25 @@ function resolvedTransform(v){
   const i=index-v.matchedSource.length,updated=target.slice(0,i)+v.replacement+target.slice(index);changed();
   if(reading){reading=updated;readingCaret=i+v.replacement.length;}else{committed=updated;caret=i+v.replacement.length;}
 }
+function deferActions(actions){pendingConfirm.queue.push(()=>{const before=stateSnapshot(),unsupported=applyActions(actions);record('deferred-actions',{actions,unsupported,before,after:stateSnapshot(),stillDeferred:!!pendingConfirm});});}
 function applyActions(actions){
-  if(pendingConfirm){pendingConfirm.actions.push(actions);return [];}
+  if(pendingConfirm){deferActions(actions);return [];}
   const unsupported=[];
   for(const [index,a] of actions.entries()){
     const v=a.arguments||{};
     switch(a.actionID){
       case 'text.insert':{
         const t=typeof v.text==='string'?v.text:v.text?.base;
-        if(t==='\n'&&reading&&queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)pendingConfirm.actions.push(actions.slice(index+1));return unsupported;}
+        if(t==='\n'&&reading&&queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)deferActions(actions.slice(index+1));return unsupported;}
         if(typeof t==='string')insertText(t);break;
       }
-      case 'text.directInsert':{const t=typeof v.text==='string'?v.text:v.text?.base;if(typeof t==='string'){if(reading&&isSymbol(t)&&!layer.startsWith('layer.utility.')){changed();insertReading(t);}else{commitKana();replaceCommitted(t);changed();}}break;}
+      case 'text.directInsert':{const t=typeof v.text==='string'?v.text:v.text?.base;if(typeof t==='string'){if(reading&&isSymbol(t)&&!layer.startsWith('layer.utility.')){appendSymbol(t);}else{commitKana();replaceCommitted(t);changed();}}break;}
       case 'logger.deleteBoundary':deleteToBoundary();break;
       case 'edit.delete':deleteText(v.count);break;
       case 'cursor.move':moveCaret(v.offset);break;
       case 'text.transform':transform(v.table);break;
       case 'logger.transformResolved':resolvedTransform(v);break;
-      case 'conversion.commit':if(queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)pendingConfirm.actions.push(actions.slice(index+1));return unsupported;}confirmKana();break;
+      case 'conversion.commit':if(queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)deferActions(actions.slice(index+1));return unsupported;}confirmKana();break;
       case 'layer.set':pendingLayers.push(['set',v.layer]);break;
       case 'layer.push':pendingLayers.push(['push',v.layer]);break;
       case 'layer.pop':pendingLayers.push(['pop','']);break;
@@ -369,7 +383,7 @@ function syncContext(){
   live.context(reading?reading.slice(0,readingCaret):committed.slice(0,caret),!!reading,!!reading&&candidates().length>0);
 }
 function flushLayer(){
-  if(active.size||pendingConfirm||!live)return;
+  if(active.size||pendingConfirm||draining||!live)return;
   try{
     syncContext();let s;
     for(const [operation,id] of pendingLayers.splice(0))s=JSON.parse(live.layer(operation,id));
@@ -449,6 +463,7 @@ function dispatchRuntime(a,snapshot,kind,elapsedMs){
   return actions.length;
 }
 function runtimeStep(a,kind,x,y,atMs){
+  if(pendingConfirm){pendingConfirm.queue.push(()=>{if(!a.failed)try{if(runtimeStep(a,kind,x,y,atMs))render();}catch(err){a.failed=true;record('runtime-error',{contactId:a.id,message:String(err.message||err)});}});return 0;}
   syncContext();const appliedMs=Math.max(a.runtimeMs||0,Math.round(atMs),0),start=performance.now();
   const s=JSON.parse(live.event(a.id,kind,x,y,appliedMs));const elapsedMs=performance.now()-start;
   a.runtimeMs=appliedMs;a.snapshot=s;
@@ -478,8 +493,9 @@ function down(e,b,entry,hitSource='key'){
   const unit=calibration.thresholdPx/profile.gesturePolicy.initialCellCommitDistance;
   const replayCell=isotropic?{width:unit,height:unit}:logicalCell;
   const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,key,start:p,last:p,lastReplay:0,events:[],cellWidth:replayCell.width,cellHeight:replayCell.height,runtimeMs:0,actions:[],runtimeDispatches:[],unsupported:[]};
-  try{syncContext();a.snapshot=JSON.parse(live.begin(a.id,a.entryId,a.cellWidth,a.cellHeight));dispatchRuntime(a,a.snapshot,'down',0);}
-  catch(err){record('runtime-error',{contactId:a.id,message:String(err.message||err)});return;}
+  const begin=()=>{try{syncContext();a.snapshot=JSON.parse(live.begin(a.id,a.entryId,a.cellWidth,a.cellHeight));dispatchRuntime(a,a.snapshot,'down',0);}
+    catch(err){a.failed=true;record('runtime-error',{contactId:a.id,message:String(err.message||err)});}};
+  if(pendingConfirm)pendingConfirm.queue.push(begin);else begin();
   record('down',{contactId:a.id,entryId:entry.id,layer,point:p,otherContacts:[...active.values()].map(x=>x.id),board:box,key,gridAtom,logicalCell,replayCell,hitSource,thresholdPx:isotropic?calibration.thresholdPx:null});
   active.set(e.pointerId,a);b.classList.add('pressed');
   try{b.setPointerCapture(e.pointerId);}catch{}
@@ -511,6 +527,12 @@ function finish(e,cancel,reason=null){
   }
   if(!cancel)a.events.push({kind:'advance',atMs:ms});
   a.events.push({kind:cancel?'cancel':'up',atMs:ms});
+  const beforeAtRelease=stateSnapshot();
+  const process=()=>processFinish(a,p,ms,cancel,beforeAtRelease);
+  if(pendingConfirm){pendingConfirm.queue.push(process);render();return;}
+  process();
+}
+function processFinish(a,p,ms,cancel,beforeAtRelease){
   const before=stateSnapshot();
   try{
     const script=replayScript(a,a.events);
@@ -527,7 +549,7 @@ function finish(e,cancel,reason=null){
       a.actions.push(...effects);
     }
     const unsupported=a.unsupported;
-    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:endpoint,actions:a.actions,runtimeDispatches:a.runtimeDispatches,unsupported,replay:script,replayMode:'legacy-default-semantics',runtimeMode:'stateful-shared-rust',replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,before,after:stateSnapshot()});
+    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:endpoint,actions:a.actions,runtimeDispatches:a.runtimeDispatches,unsupported,replay:script,replayMode:'legacy-default-semantics',runtimeMode:'stateful-shared-rust',replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,beforeAtRelease,before,after:stateSnapshot()});
     if(unsupported.length)$('status').textContent='未対応操作：'+unsupported.join('、');
     else $('status').textContent='入力可能 · 通常フリック計測';
     flushLayer();
