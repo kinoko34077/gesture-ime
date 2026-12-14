@@ -226,3 +226,5 @@
 .hold-output-controls #hold-apply-insert{flex:0 1 auto;white-space:normal}
 .hold-output-controls .hold-remove{justify-self:start;background:#eff2fa;color:#5b657c;font-size:.77rem;padding:5px 10px}
 .hold-output-controls .hold-remove:disabled{opacity:.4}
+
+.input-entry{display:flex;align-items:center;gap:10px;flex-wrap:nowrap;margin:3px 0 8px}.input-entry button{border:1px solid #ced8ed;background:#fff;color:#253b86;border-radius:6px;padding:3px 7px;white-space:nowrap;font-size:.8rem}.input-entry button:disabled{opacity:.45}.input-entry a{white-space:nowrap}
