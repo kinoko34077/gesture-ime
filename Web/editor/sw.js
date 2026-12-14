@@ -2,10 +2,10 @@
 const CACHE = 'gesture-ime-preview-__BUILD_SHA__';
 const ASSETS = ['./', './index.html', './app.js', './host-browser.js', './style.css',
   './manifest.webmanifest', './icon.svg', './apple-touch-icon.png', './icon-192.png', './icon-512.png', './default-ja.json',
-  './wasm/gesture_ime_core_web.js', './wasm/gesture_ime_core_web_bg.wasm', './flick-log.html', './flick-log.html?mode=product', './flick-log.js', './mozc-converter.js'];
+  './wasm/gesture_ime_core_web.js', './wasm/gesture_ime_core_web_bg.wasm', './flick-log.html', './flick-log.html?mode=product', './flick-log.js', './mozc-converter.js', './prediction-index.js'];
 // Large dictionary assets are cached only on successful use, not required
 // for PWA shell installation. First offline use can fall back to kana.
-const RUNTIME_ASSETS=['./vendor/mozc/hechima-worker.js','./vendor/mozc/hechima-wasm.js','./vendor/mozc/hechima-wasm.wasm','./vendor/mozc/mozc.data','./vendor/mozc/mozc.data.gz'];
+const RUNTIME_ASSETS=['./vendor/mozc/hechima-worker.js','./vendor/mozc/hechima-wasm.js','./vendor/mozc/hechima-wasm.wasm','./vendor/mozc/mozc.data','./vendor/mozc/mozc.data.gz','./vendor/mozc/prediction-index.json'];
 const PUBLIC_ASSETS = new Set([...ASSETS,...RUNTIME_ASSETS].map(path => new URL(path, self.location.href).href));
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)).then(() => self.skipWaiting()));

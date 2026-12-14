@@ -1037,6 +1037,18 @@ try {
     });
     await logger.waitForFunction(()=>document.querySelector('#reading')?.textContent==='な');
     assert.ok((await output()).endsWith(bestAi+'\nな'));
+    // Actual shipped Mozc-derived prediction lexicon, no mock data.
+    await logger.waitForFunction(()=>document.querySelector('#prediction-status')?.textContent.includes('使用可能'),null,{timeout:20000});
+    const suggestionProof=await logger.evaluate(async()=>{
+      const {PredictionIndex}=await import('./prediction-index.js');
+      const p=new PredictionIndex(await (await fetch('./vendor/mozc/prediction-index.json')).json());
+      return {prefix:p.complete('きょ',8),correction:p.correct('だおぶ',8),exact:p.exact('だいぶ'),revision:p.revision};
+    });
+    assert.equal(suggestionProof.revision,'3f235b4eb6fcff7d14ef5f0fb8ee56de7ee4c732');
+    assert.ok(suggestionProof.prefix.some(r=>r[0].startsWith('きょ')&&r[0].length>2));
+    assert.ok(suggestionProof.exact.length>0,'real dictionary contains correct reading');
+    assert.ok(suggestionProof.correction.some(r=>r[0]==='だいぶ'),'same-row correction offers observed alternative');
+    console.log('#279 Mozc-derived prefix prediction and explicit same-row correction PASS');
     // #283 real shared state: one-shot upper, caps, and hold before release.
     await key('text.enter').tap();await logger.locator('#cursor-right').click();
     await key('mode.alpha').tap();

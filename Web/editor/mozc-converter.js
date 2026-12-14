@@ -39,19 +39,21 @@ export class MozcConverter {
       if(p.type==='reconvert'){
         const reading=Array.isArray(m.segments)?m.segments.map(s=>s.key).join(''):'';
         p.resolve({reading,candidates:toCandidates(reading,m.segments)});
-      }else p.resolve(toCandidates(p.reading,m.segments));
+      }else if(p.type==='convert-detailed')p.resolve({candidates:toCandidates(p.reading,m.segments),segments:m.segments});
+      else p.resolve(toCandidates(p.reading,m.segments));
     }
   }
   convert(reading){return this.request('convert',reading);}
+  convertDetailed(reading){return this.request('convert-detailed',reading);}
   reconvert(text){return this.request('reconvert',text);}
   request(type,reading){
     if(!this.ready)return Promise.reject(new Error('Mozc未初期化'));
-    if(!reading||reading.length>256)return Promise.resolve(type==='reconvert'?null:[]);
+    if(!reading||reading.length>256)return Promise.resolve(type==='reconvert'?null:type==='convert-detailed'?{candidates:[],segments:[]}:[]);
     const id=++this.nextId;
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{this.pending.delete(id);reject(new Error('変換タイムアウト'));},10000);
       this.pending.set(id,{resolve,reject,timer,reading,type});
-      this.worker.postMessage(type==='reconvert'?{type,id,surface:reading,maxCands:24}:{type,id,kana:reading,maxCands:24});
+      this.worker.postMessage(type==='reconvert'?{type,id,surface:reading,maxCands:24}:{type:'convert',id,kana:reading,maxCands:24});
     });
   }
 }
@@ -66,6 +68,8 @@ export function toCandidates(reading,segments){
   const best=segments.map(s=>s.candidates[0]);
   add(best.join(''),reading.length);
   for(const text of segments[0].candidates)add(text,segments[0].key.length);
-  if(segments.length>1)for(const text of segments[0].candidates.slice(1,6))add([text,...best.slice(1)].join(''),reading.length);
+  if(segments.length>1)for(let i=0;i<segments.length&&out.length<48;i++)for(const text of segments[i].candidates.slice(1,6)){
+    if(out.length>=48)break;const path=best.slice();path[i]=text;add(path.join(''),reading.length);
+  }
   return out;
 }

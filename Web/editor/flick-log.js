@@ -18,6 +18,8 @@ const DELETE_BOUNDARY=/[、。！？!?…\n\r]/u;
 const isSymbol=t=>/^[\p{P}\p{S}]+$/u.test(t);
 let outputDrag=null;
 import {MozcConverter, MOZC_SOURCE} from './mozc-converter.js';
+import {PredictionIndex} from './prediction-index.js';
+let predictionIndex=null;
 const active = new Map();
 let core, live, source, profile, surface, layers, layer, cols, rows;
 let pendingLayers=[];
@@ -158,7 +160,9 @@ async function requestConversion(generation) {
   conversionBusy=true;
   const input=reading, start=now();
   try {
-    const result=await conversion.convert(input);
+    const detail=await conversion.convertDetailed(input),normal=detail.candidates;
+    const suggested=predictionIndex?.suggest(input,Array.isArray(detail.segments)&&detail.segments.every(s=>s?.key&&s.candidates?.length)?detail.segments:[])||[];
+    const result=[...normal.slice(0,3),...suggested,...normal.slice(3)];
     if(generation!==conversionGeneration||reading!==input)return;
     converted=result;candidateReading=input;
     if(retainedCandidate?.reading===reading)selection=0;
@@ -174,6 +178,8 @@ async function requestConversion(generation) {
   }
 }
 async function loadConversion() {
+  // Same-origin static lexicon; failure does not stop normal Mozc conversion.
+  fetch('./vendor/mozc/prediction-index.json').then(r=>{if(!r.ok)throw Error('lexicon '+r.status);return r.json();}).then(data=>{predictionIndex=new PredictionIndex(data);record('prediction-ready',{revision:predictionIndex.revision});$('prediction-status').textContent='辞書予測・補正候補 使用可能';if(reading&&!selected()&&!pendingConfirm){requestedReading=null;scheduleConversion();render();}}).catch(e=>{$('prediction-status').textContent='辞書予測なし（通常変換は利用可能）';record('prediction-error',{message:String(e.message||e)});});
   try {
     conversion=new MozcConverter(progress=>{
       $('dictionary-status').textContent='Mozc辞書を読込中… '+(progress.total?Math.round(progress.loaded/progress.total*100)+'%':Math.round(progress.loaded/1000000)+' MB');
@@ -218,10 +224,11 @@ function renderCandidates(){
       const text=document.createElement('span');text.className='candidate-text';text.textContent=c.text;b.append(text);
     }
     let part=b.querySelector('.candidate-range');
-    if(c.consume<reading.length){if(!part){part=document.createElement('small');part.className='candidate-range';b.append(part);}part.textContent='先頭'+c.consume+'字';}
+    const tag=c.source==='prediction'?'予測':c.source==='correction'?'補正':c.consume<reading.length?'先頭'+c.consume+'字':'';
+    if(tag){if(!part){part=document.createElement('small');part.className='candidate-range';b.append(part);}part.textContent=tag;}
     else part?.remove();
     b.classList.toggle('candidate-selected',i===selection);b.setAttribute('aria-pressed',String(i===selection));
-    b.setAttribute('aria-label',c.text+(c.consume<reading.length?'、先頭'+c.consume+'字を変換':'、全文を変換'));
+    b.setAttribute('aria-label',c.text+(tag?'、'+tag:c.consume<reading.length?'、先頭'+c.consume+'字を変換':'、全文を変換'));
     const expectedReading=reading;b.dataset.reading=expectedReading;b.onclick=()=>selectCandidate(c,expectedReading);
     if(region.children[i]!==b)region.insertBefore(b,region.children[i]||null);
   }
