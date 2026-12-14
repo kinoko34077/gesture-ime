@@ -12,12 +12,12 @@ const isSymbol=t=>/^[\p{P}\p{S}]+$/u.test(t);
 let outputDrag=null;
 import {MozcConverter, MOZC_SOURCE} from './mozc-converter.js';
 const active = new Map();
-let core, source, profile, surface, layers, layer, pendingLayer, layerStack = [], cols, rows;
+let core, live, source, profile, surface, layers, layer, cols, rows;
+let pendingLayers=[];
 let committed = '', reading = '', records = [], dropped = 0, contacts = 0, seq = 0, sessionStart = performance.now(), startISO = new Date().toISOString(), dictSource = null;
 let caret=0, readingCaret=0, anchor=null, selection=-1, queuedCycles=0, candidateSignature='', candidatePointers=new Map(), candidateDirty=false;
 let pendingConfirm=null;
 let editRevision=0, reconverting=false;
-const surfaces=new Map();
 let conversion = null, candidateReading = '', converted = [], requestedReading = null, conversionTimer = null, conversionBusy = false, conversionGeneration = 0;
 const now = () => performance.now() - sessionStart;
 const stateSnapshot=()=>({committed,reading,caret,readingCaret,anchor,selectedCandidate:selection});
@@ -332,6 +332,12 @@ function transform(tableID){
   const updated=target.slice(0,i)+value+target.slice(index);
   if(reading){reading=updated;readingCaret=i+value.length;}else{committed=updated;caret=i+value.length;}
 }
+function resolvedTransform(v){
+  const target=reading||committed,index=reading?readingCaret:caret;
+  if(typeof v.matchedSource!=='string'||!v.matchedSource||typeof v.replacement!=='string'||!target.slice(0,index).endsWith(v.matchedSource)){record('transform-stale',{...v});return;}
+  const i=index-v.matchedSource.length,updated=target.slice(0,i)+v.replacement+target.slice(index);changed();
+  if(reading){reading=updated;readingCaret=i+v.replacement.length;}else{committed=updated;caret=i+v.replacement.length;}
+}
 function applyActions(actions){
   if(pendingConfirm){pendingConfirm.actions.push(actions);return [];}
   const unsupported=[];
@@ -339,34 +345,42 @@ function applyActions(actions){
     const v=a.arguments||{};
     switch(a.actionID){
       case 'text.insert':{
-        const t=v.text?.base;
+        const t=typeof v.text==='string'?v.text:v.text?.base;
         if(t==='\n'&&reading&&queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)pendingConfirm.actions.push(actions.slice(index+1));return unsupported;}
         if(typeof t==='string')insertText(t);break;
       }
-      case 'text.directInsert':if(typeof v.text?.base==='string'){if(reading&&isSymbol(v.text.base)&&!layer.startsWith('layer.utility.')){changed();insertReading(v.text.base);}else{commitKana();replaceCommitted(v.text.base);changed();}}break;
+      case 'text.directInsert':{const t=typeof v.text==='string'?v.text:v.text?.base;if(typeof t==='string'){if(reading&&isSymbol(t)&&!layer.startsWith('layer.utility.')){changed();insertReading(t);}else{commitKana();replaceCommitted(t);changed();}}break;}
       case 'logger.deleteBoundary':deleteToBoundary();break;
       case 'edit.delete':deleteText(v.count);break;
       case 'cursor.move':moveCaret(v.offset);break;
       case 'text.transform':transform(v.table);break;
+      case 'logger.transformResolved':resolvedTransform(v);break;
       case 'conversion.commit':if(queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)pendingConfirm.actions.push(actions.slice(index+1));return unsupported;}confirmKana();break;
-      case 'layer.set':pendingLayer=v.layer;break;
-      case 'layer.push':layerStack.push(layer);pendingLayer=v.layer;break;
-      case 'layer.pop':pendingLayer=layerStack.pop()||'layer.ja';break;
+      case 'layer.set':pendingLayers.push(['set',v.layer]);break;
+      case 'layer.push':pendingLayers.push(['push',v.layer]);break;
+      case 'layer.pop':pendingLayers.push(['pop','']);break;
       case 'noop':break;
       default:unsupported.push(a.actionID);
     }
   }
   return unsupported;
 }
-function flushLayer(){if(!active.size&&!pendingConfirm&&pendingLayer){const next=pendingLayer;pendingLayer=null;showLayer(next);}}
-function inspectSurface(layerId,boardId){
-  const key=layerId+'|'+boardId;
-  if(!surfaces.has(key)){const parsed=JSON.parse(core.inspect_board(source,layerId,boardId));if(!parsed.ok)throw Error(parsed.error);surfaces.set(key,parsed.profile);}
-  return surfaces.get(key);
+function syncContext(){
+  live.context(reading?reading.slice(0,readingCaret):committed.slice(0,caret),!!reading,!!reading&&candidates().length>0);
 }
-function showLayer(id){
+function flushLayer(){
+  if(active.size||pendingConfirm||!live)return;
+  try{
+    syncContext();let s;
+    for(const [operation,id] of pendingLayers.splice(0))s=JSON.parse(live.layer(operation,id));
+    s=s||JSON.parse(live.surface());
+    // Refresh only when canonical presentation or layer changed (Shift, etc.).
+    if(!surface||JSON.stringify(s)!==JSON.stringify(surface))showLayer(s.layerId,s);
+  }catch(e){record('runtime-layer-error',{message:String(e.message||e)});}
+}
+function showLayer(id,resolved=null){
   const l=layers.find(x=>x.id===id);if(!l)return;
-  layer=id;surface=inspectSurface(id,l.rootBoardId);
+  layer=id;surface=resolved||JSON.parse(live.surface());
   const entries=surface.entries,minX=Math.min(...entries.map(e=>e.rect.x)),minY=Math.min(...entries.map(e=>e.rect.y));
   cols=Math.max(...entries.map(e=>e.rect.x+e.rect.width))-minX;
   rows=Math.max(...entries.map(e=>e.rect.y+e.rect.height))-minY;
@@ -392,13 +406,8 @@ function replayScript(a,events){return {layerId:a.layer,entryId:a.entryId,cellWi
 function previewContact(a,advance=false){
   if(!active.has(a.pointerId))return;
   try{
-    const events=a.events.slice();
-    if(advance)events.push({kind:'advance',atMs:Math.max(a.lastReplay,Math.round(now()-a.start.eventMs))});
-    const r=JSON.parse(core.trace_profile(source,JSON.stringify(replayScript(a,events))));
-    if(!r.ok)return;
-    const last=r.trace.samples.at(-1);
-    if(last.terminal)return;
-    const s=inspectSurface(a.layer,last.boardId),rootId=layers.find(l=>l.id===a.layer)?.rootBoardId;
+    const last=a.snapshot;if(!last||last.terminal)return;
+    const s=last.surface,rootId=layers.find(l=>l.id===a.layer)?.rootBoardId;
     if(s.boardId===rootId){if(a.popup)a.popup.hidden=true;a.hintBoard=null;return;}
     // Ordinary fast taps do not need a full popup. Stage 2 is immediate.
     if(!a.popup&&last.stageDepth<2&&!advance&&now()-a.start.eventMs<HINT_DELAY_MS)return;
@@ -409,7 +418,7 @@ function previewContact(a,advance=false){
     // Update content/geometry only at a real Board transition, not for every
     // candidate change. This avoids DOM recreation and repositioning flicker.
     if(a.hintBoard!==s.boardId){
-      a.hintBoard=s.boardId;a.hintAnchor=last.stageDepth>1?a.last:a.start;
+      a.hintBoard=s.boardId;a.hintAnchor={x:a.start.x+last.visualOrigin.x,y:a.start.y+last.visualOrigin.y};
       popup.dataset.boardId=s.boardId;popup.dataset.stageDepth=String(last.stageDepth);popup.replaceChildren();
       const badge=document.createElement('span');badge.className='hint-stage';badge.textContent='Stage '+Math.max(1,last.stageDepth);popup.append(badge);
       const grid=document.createElement('div');grid.className='hint-grid';
@@ -432,6 +441,25 @@ function previewContact(a,advance=false){
   }catch(err){if(!a.hintFailed){a.hintFailed=true;record('hint-error',{contactId:a.id,message:String(err.message||err)});}}
 }
 function queueHint(a){if(a.hintFrame)return;a.hintFrame=requestAnimationFrame(()=>{a.hintFrame=0;previewContact(a);});}
+function dispatchRuntime(a,snapshot,kind,elapsedMs){
+  const effects=snapshot.dispatches||[],actions=effects.map(d=>d.kind==='CompositionTailTransform'?{actionID:'logger.transformResolved',arguments:{table:d.tableId,matchedSource:d.matchedSource,replacement:d.replacement}}:{actionID:d.actionID,arguments:d.arguments||{}});
+  const before=stateSnapshot();const unsupported=actions.length?applyActions(actions):[];
+  a.actions.push(...actions);a.runtimeDispatches.push(...effects);a.unsupported.push(...unsupported);
+  if(actions.length)record('runtime-dispatch',{contactId:a.id,event:kind,atMs:snapshot.atMs,elapsedMs,actions,effects,unsupported,before,after:stateSnapshot()});
+  return actions.length;
+}
+function runtimeStep(a,kind,x,y,atMs){
+  syncContext();const appliedMs=Math.max(a.runtimeMs||0,Math.round(atMs),0),start=performance.now();
+  const s=JSON.parse(live.event(a.id,kind,x,y,appliedMs));const elapsedMs=performance.now()-start;
+  a.runtimeMs=appliedMs;a.snapshot=s;
+  record('runtime-event',{contactId:a.id,event:kind,x,y,atMs:appliedMs,requestedMs:atMs,elapsedMs,boardId:s.boardId,stageDepth:s.stageDepth,candidateEntryId:s.candidateEntryId,endpoint:s.currentEndpointEntryId});
+  return dispatchRuntime(a,s,kind,elapsedMs);
+}
+function advanceContact(a){
+  if(!active.has(a.pointerId)||a.failed)return;
+  try{if(runtimeStep(a,'advance',0,0,now()-a.start.eventMs))render();queueHint(a);}
+  catch(err){a.failed=true;record('runtime-error',{contactId:a.id,message:String(err.message||err)});}
+}
 function down(e,b,entry,hitSource='key'){
   if(e.button!==0||active.has(e.pointerId))return;
   e.preventDefault();const p=point(e),box=rect(board),key=rect(b);
@@ -449,11 +477,14 @@ function down(e,b,entry,hitSource='key'){
   const isotropic=ordinary||entry.id==='punctuation'||entry.id==='edit.delete';
   const unit=calibration.thresholdPx/profile.gesturePolicy.initialCellCommitDistance;
   const replayCell=isotropic?{width:unit,height:unit}:logicalCell;
-  const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,key,start:p,last:p,lastReplay:0,events:[],cellWidth:replayCell.width,cellHeight:replayCell.height};
+  const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,key,start:p,last:p,lastReplay:0,events:[],cellWidth:replayCell.width,cellHeight:replayCell.height,runtimeMs:0,actions:[],runtimeDispatches:[],unsupported:[]};
+  try{syncContext();a.snapshot=JSON.parse(live.begin(a.id,a.entryId,a.cellWidth,a.cellHeight));dispatchRuntime(a,a.snapshot,'down',0);}
+  catch(err){record('runtime-error',{contactId:a.id,message:String(err.message||err)});return;}
   record('down',{contactId:a.id,entryId:entry.id,layer,point:p,otherContacts:[...active.values()].map(x=>x.id),board:box,key,gridAtom,logicalCell,replayCell,hitSource,thresholdPx:isotropic?calibration.thresholdPx:null});
   active.set(e.pointerId,a);b.classList.add('pressed');
   try{b.setPointerCapture(e.pointerId);}catch{}
   a.initialHint=setTimeout(()=>previewContact(a,true),HINT_DELAY_MS);a.holdHint=setTimeout(()=>previewContact(a,true),330);
+  a.runtimeTimer=setInterval(()=>advanceContact(a),50);
 }
 function sample(a,e){
   const p=point(e);record('move',{contactId:a.id,point:p});a.last=p;
@@ -462,6 +493,7 @@ function sample(a,e){
   if(a.events.length<240)a.events.push(event);
   else{a.events[239]=event;a.replayDropped=(a.replayDropped||0)+1;}
   a.lastReplay=ms;
+  if(!a.failed)try{if(runtimeStep(a,'move',event.x,event.y,ms))render();}catch(err){a.failed=true;record('runtime-error',{contactId:a.id,message:String(err.message||err)});}
 }
 function move(e){
   const a=active.get(e.pointerId);if(!a)return;e.preventDefault();
@@ -473,7 +505,7 @@ function finish(e,cancel,reason=null){
   const a=active.get(e.pointerId);if(!a)return;e.preventDefault();
   const p=reason?{...a.last,eventMs:now()}:point(e),ms=Math.max(a.lastReplay,Math.round(p.eventMs-a.start.eventMs),0);
   record(cancel?'cancel':'up',{contactId:a.id,point:p,reason,otherContacts:[...active.values()].filter(x=>x!==a).map(x=>x.id)});
-  active.delete(e.pointerId);clearTimeout(a.initialHint);clearTimeout(a.holdHint);cancelAnimationFrame(a.hintFrame||0);a.popup?.remove();if(![...active.values()].some(x=>x.b===a.b))a.b.classList.remove('pressed');
+  active.delete(e.pointerId);clearInterval(a.runtimeTimer);clearTimeout(a.initialHint);clearTimeout(a.holdHint);cancelAnimationFrame(a.hintFrame||0);a.popup?.remove();if(![...active.values()].some(x=>x.b===a.b))a.b.classList.remove('pressed');
   if(!cancel&&(p.x!==a.start.x||p.y!==a.start.y||a.events.length)){
     a.events.push({kind:'move',x:p.x-a.start.x,y:p.y-a.start.y,atMs:ms});
   }
@@ -482,17 +514,24 @@ function finish(e,cancel,reason=null){
   const before=stateSnapshot();
   try{
     const script=replayScript(a,a.events);
-    const r=JSON.parse(core.trace_profile(source,JSON.stringify(script)));if(!r.ok)throw Error(r.error);
-    const last=r.trace.samples.at(-1),actions=last.dispatchedActions||[];
-    // Canonical geometry selects the local boundary-delete endpoint. Keep its
-    // original noop trace separate from the host-specific edit effect.
-    const hostActions=r.trace.samples.at(-2)?.currentEndpointEntryId==='logger.delete.w'&&last.terminal==='Committed'?[{actionID:'logger.deleteBoundary',arguments:{}}]:actions;
-    const unsupported=!cancel&&last.terminal==='Committed'?applyActions(hostActions):[];
-    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:last.candidateEntryId,actions,hostActions,unsupported,replay:script,replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,before,after:stateSnapshot()});
+    if(a.failed)throw Error('contact runtime already failed');
+    if(!cancel&&(p.x!==a.start.x||p.y!==a.start.y||a.events.length))runtimeStep(a,'move',p.x-a.start.x,p.y-a.start.y,ms);
+    if(!cancel)runtimeStep(a,'advance',0,0,ms);
+    const endpoint=a.snapshot?.currentEndpointEntryId;
+    runtimeStep(a,cancel?'cancel':'up',0,0,ms);
+    const last=a.snapshot;
+    if(!cancel&&last.terminal==='Committed'&&endpoint==='logger.delete.w'){
+      const effects=[{actionID:'logger.deleteBoundary',arguments:{}}],prior=stateSnapshot();
+      const unsupported=applyActions(effects);a.unsupported.push(...unsupported);
+      record('runtime-host-effect',{contactId:a.id,endpoint,actions:effects,before:prior,after:stateSnapshot()});
+      a.actions.push(...effects);
+    }
+    const unsupported=a.unsupported;
+    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:endpoint,actions:a.actions,runtimeDispatches:a.runtimeDispatches,unsupported,replay:script,replayMode:'legacy-default-semantics',runtimeMode:'stateful-shared-rust',replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,before,after:stateSnapshot()});
     if(unsupported.length)$('status').textContent='未対応操作：'+unsupported.join('、');
     else $('status').textContent='入力可能 · 通常フリック計測';
     flushLayer();
-  }catch(err){record('error',{contactId:a.id,message:String(err.message||err)});$('status').textContent='判定エラー：'+String(err.message||err);}
+  }catch(err){live.abandon(a.id);record('error',{contactId:a.id,message:String(err.message||err)});$('status').textContent='判定エラー：'+String(err.message||err);flushLayer();}
   render();
 }
 // Key-to-key visual gaps are part of the touch surface. A down in a gap
@@ -560,13 +599,13 @@ for(const [id,property] of [['key-height','heightScale'],['key-bottom','bottomSc
 }
 $('export').addEventListener('click',()=>{
   record('export',{activeContacts:[...active.values()].map(x=>x.id),pendingConfirmation:!!pendingConfirm});
-  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',hostRevision:'sixth-feedback-v1',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
+  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',hostRevision:'stateful-runtime-v1',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
   const url=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='flick-log-'+startISO.replace(/[:.]/g,'-')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 });
 $('reset').addEventListener('click',()=>{
   if(active.size||pendingConfirm||!confirm('入力と未保存のログを消して、新しい計測を始めますか？'))return;
-  committed='';reading='';caret=0;readingCaret=0;anchor=null;changed();requestedReading=null;candidateReading='';converted=[];conversionGeneration++;clearTimeout(conversionTimer);records=[];contacts=0;dropped=0;seq=0;sessionStart=performance.now();startISO=new Date().toISOString();layerStack=[];pendingLayer=null;showLayer('layer.ja');render();
+  committed='';reading='';caret=0;readingCaret=0;anchor=null;changed();requestedReading=null;candidateReading='';converted=[];conversionGeneration++;clearTimeout(conversionTimer);records=[];contacts=0;dropped=0;seq=0;sessionStart=performance.now();startISO=new Date().toISOString();pendingLayers=[];live.free();live=new core.WebInputRuntime(source);showLayer('layer.ja');render();
 });
 async function boot(){
   try{
@@ -603,6 +642,7 @@ async function boot(){
     }
     source=JSON.stringify(profile);
     const result=JSON.parse(core.inspect_profile(source));if(!result.ok)throw Error(result.error);layers=result.profile.layers;
+    live=new core.WebInputRuntime(source);
     applyCalibration();showLayer(result.profile.initialLayerId);$('status').textContent='入力可能 · 通常フリック計測';$('reset').disabled=false;render();
     loadConversion();
   }catch(e){$('status').textContent='初期化失敗：'+String(e.message||e);core=null;}

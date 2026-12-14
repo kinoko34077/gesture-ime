@@ -1015,6 +1015,25 @@ try {
     assert.equal(await logger.locator('#reading').innerText(),'あ、か。！…');
     await key('edit.delete').tap();
     assert.equal(await logger.locator('#reading').innerText(),'あ、か。！');
+    // #283 real shared state: one-shot upper, caps, and hold before release.
+    await key('text.enter').tap();await logger.locator('#cursor-right').click();
+    await key('mode.alpha').tap();
+    const beforeLatin=await output();
+    await key('alpha.shift').tap();await key('alpha.abc').tap();await key('alpha.abc').tap();
+    assert.equal(await output(),beforeLatin+'Aa');
+    await key('alpha.shift').tap();await key('alpha.shift').tap();
+    await key('alpha.abc').tap();await key('alpha.abc').tap();
+    assert.equal(await output(),beforeLatin+'AaAA');
+    await key('alpha.shift').tap();await key('alpha.abc').tap();
+    assert.equal(await output(),beforeLatin+'AaAAa');
+    await key('mode.hira').tap();
+    const del=await key('edit.delete').boundingBox();
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(del,17)]});
+    await logger.waitForFunction((before)=>document.querySelector('#output')?.textContent.length<=before-2,(await output()).length,{timeout:3000});
+    const duringHold=await output();
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+    assert.equal(await output(),duringHold);
+    console.log('#283 stateful shared Rust: Latin Shift/caps, incremental hold and cancel PASS');
     console.log('#279 sixth feedback: preserved symbol preedit, left/right and staged punctuation, stable mode slots, boundary deletion PASS');
     console.log('#279 host integrity: direct insert, grapheme delete, queued confirm/order, focus cancellation PASS');
     await logger.screenshot({path:join(process.env.RUNNER_TEMP||'.','gesture-ime-flick-reference.png'),fullPage:true});

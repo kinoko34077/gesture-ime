@@ -6,6 +6,8 @@ use wasm_bindgen::prelude::*;
 
 mod trace;
 pub use trace::trace_profile_json;
+mod input;
+pub use input::WebInputRuntime;
 mod editor;
 pub use editor::WebProfileEditor;
 
