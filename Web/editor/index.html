@@ -13,8 +13,9 @@
 <!-- kinotch-app-icons:end -->
   <link rel="stylesheet" href="./style.css">
   <title>Gesture IME Studio — Web検証</title>
+<style>#input-dialog{position:fixed;inset:0;margin:0;width:100%;max-width:none;height:100dvh;max-height:none;padding:0;border:0;background:#17191d}#input-frame{width:100%;height:100%;border:0;display:block}</style>
 </head>
-<body>
+<body><dialog id="input-dialog" aria-label="Gesture IME 実入力"><iframe id="input-frame" title="Gesture IME 実入力"></iframe></dialog>
   <main id="app" data-workspace="test">
     <header class="app-header">
       <div>
@@ -29,7 +30,7 @@
       <button id="mode-edit" type="button" class="mode-choice" aria-pressed="false">✎ 編集する</button>
     </nav>
     <p id="try-instructions" class="try-instructions">① 種類を選ぶ　② キーをタップ／フリック　③ 下の入力結果を見る</p>
-    <p class="hint"><a href="./flick-log.html">通常フリック入力・運動ログの計測ページ</a></p>
+    <p class="hint input-entry"><button id="mode-input" type="button" disabled>実入力</button><button id="mode-profile-input" type="button" disabled>編集中Profileで入力</button><a href="./flick-log.html">運動計測</a></p>
     <section class="toolbar" aria-label="Profile読み込み">
       <div>
         <label class="section-label" for="profile-file">Profile</label>

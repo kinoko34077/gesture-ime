@@ -878,7 +878,7 @@ try {
     await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[pt(arrow,11,arrow.width*.85,-arrow.height*.85)]});
     await logger.locator('.flick-hint[data-board-id="board.symbols.sym.arrow.stage2"]').waitFor({timeout:5000});
     await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
-    assert.equal(await logger.locator('.flick-hint').count(),0);
+    await logger.waitForFunction(()=>document.querySelectorAll('.flick-hint').length===0,null,{timeout:2000});
     // Return to kana from symbol layer; prove physical 25px threshold,
     // short movement tap, 45-degree boundary, spacing hit area and fast-tap hint.
     await key('mode.hira').tap();
@@ -935,7 +935,7 @@ try {
     await logger.waitForFunction(()=>document.querySelector('.hint-active')?.dataset.entryId==='kana.a.w');
     assert.equal(await logger.evaluate(()=>window.__hintCell===document.querySelector('.flick-hint .hint-cell')),true);
     await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
-    assert.equal(await logger.locator('.flick-hint').count(),0);
+    await logger.waitForFunction(()=>document.querySelectorAll('.flick-hint').length===0,null,{timeout:2000});
     // Actual calibrated threshold is independent of key height.
     await logger.evaluate(()=>{const r=document.getElementById('flick-threshold');r.value='30';r.dispatchEvent(new Event('change'));});
     await gesturePx('kana.na',0,-29);
@@ -1015,6 +1015,47 @@ try {
     assert.equal(await logger.locator('#reading').innerText(),'あ、か。！…');
     await key('edit.delete').tap();
     assert.equal(await logger.locator('#reading').innerText(),'あ、か。！');
+    // Preserve a selected conversion surface when adding a symbol, with no
+    // committed prefix change until explicit confirmation.
+    await key('text.enter').tap();await logger.locator('#cursor-right').click();
+    await key('kana.a').tap();await flick('kana.a',-1,0);
+    await logger.locator('[data-candidate="愛"]').first().waitFor({timeout:20000});
+    await key('text.space').tap();
+    const chosen=await logger.locator('#reading').innerText(),committedBeforeSymbol=await logger.locator('#committed').innerText();
+    await gesturePx('punctuation',55,0);
+    assert.equal(await logger.locator('#reading').innerText(),chosen+'。');
+    assert.equal(await logger.locator('#committed').innerText(),committedBeforeSymbol);
+    await logger.waitForFunction(()=>document.querySelector('#candidates')?.getAttribute('aria-busy')==='false');
+    assert.equal(await logger.locator('#reading').innerText(),chosen+'。');
+    await key('text.enter').tap();
+    assert.ok((await output()).endsWith(chosen+'。'));
+    // Two immediate Enter actions: first confirms pending conversion, second
+    // resolves in the new context and inserts a newline.
+    await logger.evaluate(()=>{
+      function tap(id,pointerId,dx=0){const b=document.querySelector('[data-entry-id="'+id+'"]'),r=b.getBoundingClientRect(),args={bubbles:true,cancelable:true,pointerId,pointerType:'touch',button:0,clientX:r.x+r.width/2,clientY:r.y+r.height/2};b.dispatchEvent(new PointerEvent('pointerdown',args));b.dispatchEvent(new PointerEvent('pointerup',{...args,clientX:args.clientX+dx}));}
+      tap('kana.a',111);tap('kana.a',112,-45);tap('text.space',113);tap('text.enter',114);tap('text.enter',115);tap('kana.na',116);
+    });
+    await logger.waitForFunction(()=>document.querySelector('#reading')?.textContent==='な');
+    assert.ok((await output()).endsWith(bestAi+'\nな'));
+    // #283 real shared state: one-shot upper, caps, and hold before release.
+    await key('text.enter').tap();await logger.locator('#cursor-right').click();
+    await key('mode.alpha').tap();
+    const beforeLatin=await output();
+    await key('alpha.shift').tap();await key('alpha.abc').tap();await key('alpha.abc').tap();
+    assert.equal(await output(),beforeLatin+'Aa');
+    await key('alpha.shift').tap();await key('alpha.shift').tap();
+    await key('alpha.abc').tap();await key('alpha.abc').tap();
+    assert.equal(await output(),beforeLatin+'AaAA');
+    await key('alpha.shift').tap();await key('alpha.abc').tap();
+    assert.equal(await output(),beforeLatin+'AaAAa');
+    await key('mode.hira').tap();
+    const del=await key('edit.delete').boundingBox();
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pt(del,17)]});
+    await logger.waitForFunction((before)=>document.querySelector('#output')?.textContent.length<=before-2,(await output()).length,{timeout:3000});
+    const duringHold=await output();
+    await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+    assert.equal(await output(),duringHold);
+    console.log('#283 stateful shared Rust: Latin Shift/caps, incremental hold and cancel PASS');
     console.log('#279 sixth feedback: preserved symbol preedit, left/right and staged punctuation, stable mode slots, boundary deletion PASS');
     console.log('#279 host integrity: direct insert, grapheme delete, queued confirm/order, focus cancellation PASS');
     await logger.screenshot({path:join(process.env.RUNNER_TEMP||'.','gesture-ime-flick-reference.png'),fullPage:true});
@@ -1022,6 +1063,33 @@ try {
     console.log('#275 flick logger: Wasm cardinal/tap, two-contact overlap, dictionary selection, correction, JSON download PASS');
   } finally { await loggerContext.close(); }
 
+  // Main PWA product route uses the same stateful input host without log
+  // collection. Exact editor Profile handoff preserves unsaved editor state.
+  const productContext=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:'block'});
+  try{
+    const product=await productContext.newPage();product.on('pageerror',error=>errors.push(String(error)));
+    await product.goto('http://127.0.0.1:8765/');
+    await product.locator('#mode-input').waitFor();await product.locator('#mode-input').click({timeout:25000});
+    const frame=product.frameLocator('#input-frame');
+    await frame.locator('[data-entry-id="kana.a"]').waitFor({timeout:25000});
+    assert.equal(await frame.locator('#export').isVisible(),false);
+    assert.equal(await frame.locator('#copy-text').isVisible(),true);
+    await frame.locator('[data-entry-id="kana.a"]').tap();
+    assert.equal(await frame.locator('#output').innerText(),'あ');
+    await frame.locator('#back-link').click();
+    await product.locator('#input-dialog').waitFor({state:'hidden',timeout:25000});
+    assert.equal(await product.locator('#input-dialog').isVisible(),false);
+    await product.locator('#mode-edit').click();
+    await product.locator('[data-entry-id="kana.a"]').click();
+    await product.locator('#entry-text').fill('編集中');
+    await product.locator('#apply-key-text').click();
+    await product.locator('#mode-profile-input').click();
+    await frame.locator('[data-entry-id="kana.a"]').waitFor({timeout:25000});
+    assert.equal(await frame.locator('[data-entry-id="kana.a"] .key-label').innerText(),'編集中');
+    await frame.locator('#back-link').click();
+    assert.equal(await product.locator('[data-entry-id="kana.a"] .key-label').innerText(),'編集中');
+    console.log('#205 PWA real input: shared stateful host, reference and exact unsaved Profile, no measurement log PASS');
+  }finally{await productContext.close();}
   if (errors.length) throw new Error('browser pageerror: ' + errors.join('; '));
 
   await page.screenshot({path: join(process.env.RUNNER_TEMP || '.', 'gesture-ime-mobile-smoke.png'), fullPage: true});

@@ -697,6 +697,7 @@ function refreshEditor(snapshot, selectedId = state.selected?.id) {
   $('redo-edit').disabled = !snapshot.canRedo;
   $('save-local').disabled = false;
   $('export-profile').disabled = false;
+  $('mode-input').disabled=false;$('mode-profile-input').disabled=false;
   renderSaveInfo(snapshot);
   renderBoardPickers();
   renderBoard();
@@ -1250,6 +1251,24 @@ $('macro-remove-action').addEventListener('click', () => {
   } catch (e) { macroActionStatus('アクションを削除できません: ' + String(e), true); }
 });
 
+// Product input and diagnostic replay share one Wasm host. The dialog keeps
+// unsaved editor state alive; only same-origin frame receives the chosen Profile.
+let inputHandoff=null;
+const inputDialog=$('input-dialog'),inputFrame=$('input-frame');
+function openInput(reference){
+  try{
+    inputHandoff={kind:'gesture-ime.input-profile',reference,profileJSON:reference?null:editorSnapshot().profileJSON,layerId:state.viewLayerId};
+    inputDialog.showModal();inputFrame.src='./flick-log.html?mode=product';
+  }catch(error){status('実入力を開けません: '+String(error),true);}
+}
+window.addEventListener('message',event=>{
+  if(event.origin!==location.origin||event.source!==inputFrame.contentWindow||!inputDialog.open)return;
+  if(event.data?.kind==='gesture-ime.input-ready'&&inputHandoff)inputFrame.contentWindow.postMessage(inputHandoff,location.origin);
+  else if(event.data?.kind==='gesture-ime.input-close')inputDialog.close();
+});
+inputDialog.addEventListener('close',()=>{inputHandoff=null;inputFrame.removeAttribute('src');});
+$('mode-input').addEventListener('click',()=>openInput(true));
+$('mode-profile-input').addEventListener('click',()=>openInput(false));
 $('mode-test').addEventListener('click', () => setWorkspaceMode('test'));
 $('mode-edit').addEventListener('click', () => setWorkspaceMode('edit'));
 $('clear-test-output').addEventListener('click', () => {

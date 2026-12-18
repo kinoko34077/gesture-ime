@@ -1,6 +1,13 @@
 // Experiment-only Web host adapter; gesture geometry and judgment remain canonical Rust.
 const $ = id => document.getElementById(id);
 const board = $('board');
+const productMode=new URLSearchParams(location.search).get('mode')==='product';
+let referenceLayout=true,initialLayerId='layer.ja';
+const productProfile=productMode&&parent!==window?new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>reject(Error('StudioからProfileを取得できません')),10000);
+  function receive(e){if(e.origin!==location.origin||e.source!==parent||e.data?.kind!=='gesture-ime.input-profile')return;clearTimeout(timer);window.removeEventListener('message',receive);resolve(e.data);}
+  window.addEventListener('message',receive);parent.postMessage({kind:'gesture-ime.input-ready'},location.origin);
+}):Promise.resolve(null);
 const MAX_POINTS = 100000;
 // Reference: user screenshot 710×1536; kana board y1018–1393, width 710.
 // Geometry and the provisional OSS-inspired threshold are independent parameters.
@@ -12,12 +19,12 @@ const isSymbol=t=>/^[\p{P}\p{S}]+$/u.test(t);
 let outputDrag=null;
 import {MozcConverter, MOZC_SOURCE} from './mozc-converter.js';
 const active = new Map();
-let core, source, profile, surface, layers, layer, pendingLayer, layerStack = [], cols, rows;
+let core, live, source, profile, surface, layers, layer, cols, rows;
+let pendingLayers=[];
 let committed = '', reading = '', records = [], dropped = 0, contacts = 0, seq = 0, sessionStart = performance.now(), startISO = new Date().toISOString(), dictSource = null;
 let caret=0, readingCaret=0, anchor=null, selection=-1, queuedCycles=0, candidateSignature='', candidatePointers=new Map(), candidateDirty=false;
-let pendingConfirm=null;
+let pendingConfirm=null,draining=false,retainedCandidate=null;
 let editRevision=0, reconverting=false;
-const surfaces=new Map();
 let conversion = null, candidateReading = '', converted = [], requestedReading = null, conversionTimer = null, conversionBusy = false, conversionGeneration = 0;
 const now = () => performance.now() - sessionStart;
 const stateSnapshot=()=>({committed,reading,caret,readingCaret,anchor,selectedCandidate:selection});
@@ -27,11 +34,11 @@ function boundaries(s){return segmenter?[...segmenter.segment(s)].map(x=>x.index
 const prev=(s,i)=>{const b=boundaries(s);for(let j=b.length-1;j>=0;j--)if(b[j]<i)return b[j];return 0;};
 const next=(s,i)=>boundaries(s).find(x=>x>i)??s.length;
 const snap=(s,i)=>boundaries(s).reduce((a,b)=>Math.abs(b-i)<Math.abs(a-i)?b:a,0);
-function clearSelection(){selection=-1;queuedCycles=0;}
+function clearSelection(){selection=-1;queuedCycles=0;retainedCandidate=null;}
 function changed(){editRevision++;clearSelection();}
 function replaceCommitted(t){const [lo,hi]=range();committed=committed.slice(0,lo)+t+committed.slice(hi);caret=lo+t.length;anchor=null;}
 function insertReading(t){reading=reading.slice(0,readingCaret)+t+reading.slice(readingCaret);readingCaret+=t.length;}
-function selected(){return candidates()[selection]||null;}
+function selected(){return candidates()[selection]||(retainedCandidate?.reading===reading?retainedCandidate.candidate:null);}
 function moveCaret(offset){
   const before=stateSnapshot();
   clearSelection();editRevision++;
@@ -61,7 +68,7 @@ function renderText(){
   $('select-range').classList.toggle('selected-control',anchor!==null);
   for(const id of ['cursor-left','cursor-right','select-range'])$(id).disabled=!!pendingConfirm;
   const enter=board.querySelector('[data-entry-id="text.enter"] .key-label'),space=board.querySelector('[data-entry-id="text.space"] .key-label');
-  if(enter)enter.textContent=reading?'確定':'改行';if(space)space.textContent=reading?'変換':'空白';
+  if(referenceLayout){if(enter)enter.textContent=reading?'確定':'改行';if(space)space.textContent=reading?'変換':'空白';}
   $('reconvert').disabled=!!reading||lo===hi||!conversion?.ready||reconverting;
   const output=$('output'),target=output.querySelector('.text-caret,mark');
   if(target){const box=output.getBoundingClientRect(),r=target.getBoundingClientRect();if(r.top<box.top+6)output.scrollTop+=r.top-box.top-6;else if(r.bottom>box.bottom-6)output.scrollTop+=r.bottom-box.bottom+6;}
@@ -95,6 +102,7 @@ function stamp(e) {
   return Number.isFinite(t) ? t - sessionStart : now();
 }
 function record(kind, data = {}) {
+  if(productMode)return;
   if (records.length >= MAX_POINTS) { dropped++; return; }
   records.push({seq: ++seq, kind, observedMs: now(), ...data});
 }
@@ -131,7 +139,8 @@ function kanaCandidates() {
 function candidates() {
   if (!reading) return [];
   const seen = new Set();
-  return [...(candidateReading===reading?converted:[]),...kanaCandidates()].filter(c=>{
+  const retained=retainedCandidate?.reading===reading?[retainedCandidate.candidate]:[];
+  return [...retained,...(candidateReading===reading?converted:[]),...kanaCandidates()].filter(c=>{
     const key=JSON.stringify([c.text,c.consume]);if(seen.has(key))return false;seen.add(key);return true;
   });
 }
@@ -152,12 +161,13 @@ async function requestConversion(generation) {
     const result=await conversion.convert(input);
     if(generation!==conversionGeneration||reading!==input)return;
     converted=result;candidateReading=input;
-    if(queuedCycles){const count=candidates().length;selection=count?(queuedCycles-1)%count:-1;queuedCycles=0;}
+    if(retainedCandidate?.reading===reading)selection=0;
+    if(queuedCycles){const count=candidates().length;selection=count?(selection+queuedCycles)%count:-1;queuedCycles=0;}
     record('candidates-presented',{reading:input,candidates:candidates(),elapsedMs:now()-start,engine:dictSource});
     if(pendingConfirm&&pendingConfirm.reading===input)finishPendingConfirm('converted');
     renderText();renderCandidates();
   } catch(e) {
-    if(generation===conversionGeneration){$('dictionary-status').textContent='Mozc変換エラー：'+String(e.message||e);candidateReading=input;converted=[];if(pendingConfirm)finishPendingConfirm('fallback');renderText();renderCandidates();}
+    if(generation===conversionGeneration){$('dictionary-status').textContent='Mozc変換エラー：'+String(e.message||e);candidateReading=input;converted=[];if(retainedCandidate?.reading===reading)selection=0;if(pendingConfirm)finishPendingConfirm('fallback');renderText();renderCandidates();}
   } finally {
     conversionBusy=false;
     if(generation!==conversionGeneration&&reading&&conversion?.ready)requestConversion(conversionGeneration);
@@ -257,7 +267,7 @@ function commitKana(){
 // Enter follows immediately. Preserve subsequent key actions in order until
 // the requested result arrives; bound the wait and record explicit fallback.
 function beginPendingConfirm(){
-  const transaction={reading,actions:[],timer:null};
+  const transaction={reading,queue:[],timer:null};
   pendingConfirm=transaction;
   transaction.timer=setTimeout(()=>{if(pendingConfirm===transaction)finishPendingConfirm('timeout');},300);
   record('confirm-pending',{reading,queuedCycles});
@@ -266,9 +276,20 @@ function finishPendingConfirm(outcome){
   const p=pendingConfirm;if(!p)return;
   clearTimeout(p.timer);pendingConfirm=null;
   const before=stateSnapshot();
-  confirmKana();record('confirm-resolved',{outcome,before,after:stateSnapshot(),deferredBatches:p.actions.length});
-  for(const actions of p.actions){const before=stateSnapshot();const unsupported=applyActions(actions);record('deferred-actions',{actions,unsupported,before,after:stateSnapshot(),stillDeferred:!!pendingConfirm});}
-  flushLayer();render();
+  confirmKana();record('confirm-resolved',{outcome,before,after:stateSnapshot(),deferredBatches:p.queue.length});
+  draining=true;
+  try{for(const op of p.queue){if(pendingConfirm)pendingConfirm.queue.push(op);else op();}}
+  finally{draining=false;flushLayer();render();}
+}
+function appendSymbol(t){
+  const old=reading,c=selected(),position=readingCaret;
+  changed();insertReading(t);
+  // Preserve a selected conversion without committing it. Insertion in the
+  // converted prefix itself invalidates the choice; insertion after it does not.
+  if(c&&position>=c.consume){
+    const candidate=position===old.length&&c.consume===old.length?{text:c.text+t,consume:reading.length,source:'retained'}:{...c,source:'retained'};
+    retainedCandidate={reading,candidate};selection=0;
+  }
 }
 function insertText(t){
   for(const ch of t){
@@ -278,7 +299,7 @@ function insertText(t){
       if(selected())confirmKana();
       if(!reading&&anchor!==null)replaceCommitted('');
       changed();insertReading(ch);
-    }else if(reading&&isSymbol(ch)){changed();insertReading(ch);}
+    }else if(reading&&isSymbol(ch)){appendSymbol(ch);}
     else{commitKana();changed();replaceCommitted(ch);}
   }
 }
@@ -332,41 +353,56 @@ function transform(tableID){
   const updated=target.slice(0,i)+value+target.slice(index);
   if(reading){reading=updated;readingCaret=i+value.length;}else{committed=updated;caret=i+value.length;}
 }
+function resolvedTransform(v){
+  const target=reading||committed,index=reading?readingCaret:caret;
+  if(typeof v.matchedSource!=='string'||!v.matchedSource||typeof v.replacement!=='string'||!target.slice(0,index).endsWith(v.matchedSource)){record('transform-stale',{...v});return;}
+  const i=index-v.matchedSource.length,updated=target.slice(0,i)+v.replacement+target.slice(index);changed();
+  if(reading){reading=updated;readingCaret=i+v.replacement.length;}else{committed=updated;caret=i+v.replacement.length;}
+}
+function deferActions(actions){pendingConfirm.queue.push(()=>{const before=stateSnapshot(),unsupported=applyActions(actions);record('deferred-actions',{actions,unsupported,before,after:stateSnapshot(),stillDeferred:!!pendingConfirm});});}
 function applyActions(actions){
-  if(pendingConfirm){pendingConfirm.actions.push(actions);return [];}
+  if(pendingConfirm){deferActions(actions);return [];}
   const unsupported=[];
   for(const [index,a] of actions.entries()){
     const v=a.arguments||{};
     switch(a.actionID){
       case 'text.insert':{
-        const t=v.text?.base;
-        if(t==='\n'&&reading&&queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)pendingConfirm.actions.push(actions.slice(index+1));return unsupported;}
+        const t=typeof v.text==='string'?v.text:v.text?.base;
+        if(t==='\n'&&reading&&queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)deferActions(actions.slice(index+1));return unsupported;}
         if(typeof t==='string')insertText(t);break;
       }
-      case 'text.directInsert':if(typeof v.text?.base==='string'){if(reading&&isSymbol(v.text.base)&&!layer.startsWith('layer.utility.')){changed();insertReading(v.text.base);}else{commitKana();replaceCommitted(v.text.base);changed();}}break;
+      case 'text.directInsert':{const t=typeof v.text==='string'?v.text:v.text?.base;if(typeof t==='string'){if(reading&&isSymbol(t)&&!layer.startsWith('layer.utility.')){appendSymbol(t);}else{commitKana();replaceCommitted(t);changed();}}break;}
       case 'logger.deleteBoundary':deleteToBoundary();break;
       case 'edit.delete':deleteText(v.count);break;
       case 'cursor.move':moveCaret(v.offset);break;
       case 'text.transform':transform(v.table);break;
-      case 'conversion.commit':if(queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)pendingConfirm.actions.push(actions.slice(index+1));return unsupported;}confirmKana();break;
-      case 'layer.set':pendingLayer=v.layer;break;
-      case 'layer.push':layerStack.push(layer);pendingLayer=v.layer;break;
-      case 'layer.pop':pendingLayer=layerStack.pop()||'layer.ja';break;
+      case 'logger.transformResolved':resolvedTransform(v);break;
+      case 'conversion.commit':if(queuedCycles&&conversion?.ready&&candidateReading!==reading){beginPendingConfirm();if(index+1<actions.length)deferActions(actions.slice(index+1));return unsupported;}confirmKana();break;
+      case 'layer.set':pendingLayers.push(['set',v.layer]);break;
+      case 'layer.push':pendingLayers.push(['push',v.layer]);break;
+      case 'layer.pop':pendingLayers.push(['pop','']);break;
       case 'noop':break;
       default:unsupported.push(a.actionID);
     }
   }
   return unsupported;
 }
-function flushLayer(){if(!active.size&&!pendingConfirm&&pendingLayer){const next=pendingLayer;pendingLayer=null;showLayer(next);}}
-function inspectSurface(layerId,boardId){
-  const key=layerId+'|'+boardId;
-  if(!surfaces.has(key)){const parsed=JSON.parse(core.inspect_board(source,layerId,boardId));if(!parsed.ok)throw Error(parsed.error);surfaces.set(key,parsed.profile);}
-  return surfaces.get(key);
+function syncContext(){
+  live.context(reading?reading.slice(0,readingCaret):committed.slice(0,caret),!!reading,!!reading&&candidates().length>0);
 }
-function showLayer(id){
+function flushLayer(){
+  if(active.size||pendingConfirm||draining||!live)return;
+  try{
+    syncContext();let s;
+    for(const [operation,id] of pendingLayers.splice(0))s=JSON.parse(live.layer(operation,id));
+    s=s||JSON.parse(live.surface());
+    // Refresh only when canonical presentation or layer changed (Shift, etc.).
+    if(!surface||JSON.stringify(s)!==JSON.stringify(surface))showLayer(s.layerId,s);
+  }catch(e){record('runtime-layer-error',{message:String(e.message||e)});}
+}
+function showLayer(id,resolved=null){
   const l=layers.find(x=>x.id===id);if(!l)return;
-  layer=id;surface=inspectSurface(id,l.rootBoardId);
+  layer=id;surface=resolved||JSON.parse(live.surface());
   const entries=surface.entries,minX=Math.min(...entries.map(e=>e.rect.x)),minY=Math.min(...entries.map(e=>e.rect.y));
   cols=Math.max(...entries.map(e=>e.rect.x+e.rect.width))-minX;
   rows=Math.max(...entries.map(e=>e.rect.y+e.rect.height))-minY;
@@ -374,7 +410,7 @@ function showLayer(id){
   for(const e of entries){
     const b=document.createElement('button');b.type='button';b.className='key'+(/^(kana\.(?!transform)|num\.|alpha\.(?!shift)|sym\.|punctuation)/.test(e.id)?'':' utility');
     b.dataset.entryId=e.id;if(e.id==='mode.symbols'&&id==='layer.symbols'||e.id==='mode.numbers'&&id==='layer.numbers'||e.id==='mode.alpha'&&id==='layer.ja'||e.id==='mode.hira'&&id==='layer.alpha')b.classList.add('mode-current');b.style.gridColumn=(e.rect.x-minX+1)+' / span '+e.rect.width;b.style.gridRow=(e.rect.y-minY+1)+' / span '+e.rect.height;
-    const label=document.createElement('span');label.className='key-label';label.textContent=e.id==='text.enter'?'確定 / 改行':e.id==='text.space'?'変換 / 空白':e.id==='punctuation'?'、。?!':e.text||e.id;b.append(label);
+    const label=document.createElement('span');label.className='key-label';label.textContent=referenceLayout?(e.id==='text.enter'?'確定 / 改行':e.id==='text.space'?'変換 / 空白':e.id==='punctuation'?'、。?!':e.text||e.id):e.text||e.id;b.append(label);
     b.setAttribute('aria-label',e.accessibilityLabel||e.text||e.id);
     const guides=(e.guides||[]).filter(g=>g.label&&Number.isFinite(g.centerX)&&Number.isFinite(g.centerY)&&(g.centerX||g.centerY));
     // Kana keeps directional legends; other layers show a compact unordered-by-geometry sublabel row.
@@ -392,13 +428,8 @@ function replayScript(a,events){return {layerId:a.layer,entryId:a.entryId,cellWi
 function previewContact(a,advance=false){
   if(!active.has(a.pointerId))return;
   try{
-    const events=a.events.slice();
-    if(advance)events.push({kind:'advance',atMs:Math.max(a.lastReplay,Math.round(now()-a.start.eventMs))});
-    const r=JSON.parse(core.trace_profile(source,JSON.stringify(replayScript(a,events))));
-    if(!r.ok)return;
-    const last=r.trace.samples.at(-1);
-    if(last.terminal)return;
-    const s=inspectSurface(a.layer,last.boardId),rootId=layers.find(l=>l.id===a.layer)?.rootBoardId;
+    const last=a.snapshot;if(!last||last.terminal)return;
+    const s=last.surface,rootId=layers.find(l=>l.id===a.layer)?.rootBoardId;
     if(s.boardId===rootId){if(a.popup)a.popup.hidden=true;a.hintBoard=null;return;}
     // Ordinary fast taps do not need a full popup. Stage 2 is immediate.
     if(!a.popup&&last.stageDepth<2&&!advance&&now()-a.start.eventMs<HINT_DELAY_MS)return;
@@ -409,7 +440,7 @@ function previewContact(a,advance=false){
     // Update content/geometry only at a real Board transition, not for every
     // candidate change. This avoids DOM recreation and repositioning flicker.
     if(a.hintBoard!==s.boardId){
-      a.hintBoard=s.boardId;a.hintAnchor=last.stageDepth>1?a.last:a.start;
+      a.hintBoard=s.boardId;a.hintAnchor={x:a.start.x+last.visualOrigin.x,y:a.start.y+last.visualOrigin.y};
       popup.dataset.boardId=s.boardId;popup.dataset.stageDepth=String(last.stageDepth);popup.replaceChildren();
       const badge=document.createElement('span');badge.className='hint-stage';badge.textContent='Stage '+Math.max(1,last.stageDepth);popup.append(badge);
       const grid=document.createElement('div');grid.className='hint-grid';
@@ -432,6 +463,26 @@ function previewContact(a,advance=false){
   }catch(err){if(!a.hintFailed){a.hintFailed=true;record('hint-error',{contactId:a.id,message:String(err.message||err)});}}
 }
 function queueHint(a){if(a.hintFrame)return;a.hintFrame=requestAnimationFrame(()=>{a.hintFrame=0;previewContact(a);});}
+function dispatchRuntime(a,snapshot,kind,elapsedMs){
+  const effects=snapshot.dispatches||[],actions=effects.map(d=>d.kind==='CompositionTailTransform'?{actionID:'logger.transformResolved',arguments:{table:d.tableId,matchedSource:d.matchedSource,replacement:d.replacement}}:{actionID:d.actionID,arguments:d.arguments||{}});
+  const before=stateSnapshot();const unsupported=actions.length?applyActions(actions):[];
+  a.actions.push(...actions);a.runtimeDispatches.push(...effects);a.unsupported.push(...unsupported);
+  if(actions.length)record('runtime-dispatch',{contactId:a.id,event:kind,atMs:snapshot.atMs,elapsedMs,actions,effects,unsupported,before,after:stateSnapshot()});
+  return actions.length;
+}
+function runtimeStep(a,kind,x,y,atMs){
+  if(pendingConfirm){pendingConfirm.queue.push(()=>{if(!a.failed)try{if(runtimeStep(a,kind,x,y,atMs))render();}catch(err){a.failed=true;record('runtime-error',{contactId:a.id,message:String(err.message||err)});}});return 0;}
+  syncContext();const appliedMs=Math.max(a.runtimeMs||0,Math.round(atMs),0),start=performance.now();
+  const s=JSON.parse(live.event(a.id,kind,x,y,appliedMs));const elapsedMs=performance.now()-start;
+  a.runtimeMs=appliedMs;a.snapshot=s;
+  record('runtime-event',{contactId:a.id,event:kind,x,y,atMs:appliedMs,requestedMs:atMs,elapsedMs,boardId:s.boardId,stageDepth:s.stageDepth,candidateEntryId:s.candidateEntryId,endpoint:s.currentEndpointEntryId});
+  return dispatchRuntime(a,s,kind,elapsedMs);
+}
+function advanceContact(a){
+  if(!active.has(a.pointerId)||a.failed)return;
+  try{if(runtimeStep(a,'advance',0,0,now()-a.start.eventMs))render();queueHint(a);}
+  catch(err){a.failed=true;record('runtime-error',{contactId:a.id,message:String(err.message||err)});}
+}
 function down(e,b,entry,hitSource='key'){
   if(e.button!==0||active.has(e.pointerId))return;
   e.preventDefault();const p=point(e),box=rect(board),key=rect(b);
@@ -446,14 +497,18 @@ function down(e,b,entry,hitSource='key'){
   // boundaries are physical rather than distorted by a short/wide key.
   // Keep eight-way, punctuation, utility and staged geometry unchanged.
   const ordinary=layer==='layer.ja'&&/^kana\.(a|ka|sa|ta|na|ha|ma|ya|ra|wa)$/.test(entry.id);
-  const isotropic=ordinary||entry.id==='punctuation'||entry.id==='edit.delete';
+  const isotropic=referenceLayout&&(ordinary||entry.id==='punctuation'||entry.id==='edit.delete');
   const unit=calibration.thresholdPx/profile.gesturePolicy.initialCellCommitDistance;
   const replayCell=isotropic?{width:unit,height:unit}:logicalCell;
-  const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,key,start:p,last:p,lastReplay:0,events:[],cellWidth:replayCell.width,cellHeight:replayCell.height};
+  const a={id:++contacts,pointerId:e.pointerId,entryId:entry.id,layer,b,key,start:p,last:p,lastReplay:0,events:[],cellWidth:replayCell.width,cellHeight:replayCell.height,runtimeMs:0,actions:[],runtimeDispatches:[],unsupported:[]};
+  const begin=()=>{try{syncContext();a.snapshot=JSON.parse(live.begin(a.id,a.entryId,a.cellWidth,a.cellHeight));dispatchRuntime(a,a.snapshot,'down',0);}
+    catch(err){a.failed=true;record('runtime-error',{contactId:a.id,message:String(err.message||err)});}};
+  if(pendingConfirm)pendingConfirm.queue.push(begin);else begin();
   record('down',{contactId:a.id,entryId:entry.id,layer,point:p,otherContacts:[...active.values()].map(x=>x.id),board:box,key,gridAtom,logicalCell,replayCell,hitSource,thresholdPx:isotropic?calibration.thresholdPx:null});
   active.set(e.pointerId,a);b.classList.add('pressed');
   try{b.setPointerCapture(e.pointerId);}catch{}
   a.initialHint=setTimeout(()=>previewContact(a,true),HINT_DELAY_MS);a.holdHint=setTimeout(()=>previewContact(a,true),330);
+  a.runtimeTimer=setInterval(()=>advanceContact(a),50);
 }
 function sample(a,e){
   const p=point(e);record('move',{contactId:a.id,point:p});a.last=p;
@@ -462,6 +517,7 @@ function sample(a,e){
   if(a.events.length<240)a.events.push(event);
   else{a.events[239]=event;a.replayDropped=(a.replayDropped||0)+1;}
   a.lastReplay=ms;
+  if(!a.failed)try{if(runtimeStep(a,'move',event.x,event.y,ms))render();}catch(err){a.failed=true;record('runtime-error',{contactId:a.id,message:String(err.message||err)});}
 }
 function move(e){
   const a=active.get(e.pointerId);if(!a)return;e.preventDefault();
@@ -473,26 +529,39 @@ function finish(e,cancel,reason=null){
   const a=active.get(e.pointerId);if(!a)return;e.preventDefault();
   const p=reason?{...a.last,eventMs:now()}:point(e),ms=Math.max(a.lastReplay,Math.round(p.eventMs-a.start.eventMs),0);
   record(cancel?'cancel':'up',{contactId:a.id,point:p,reason,otherContacts:[...active.values()].filter(x=>x!==a).map(x=>x.id)});
-  active.delete(e.pointerId);clearTimeout(a.initialHint);clearTimeout(a.holdHint);cancelAnimationFrame(a.hintFrame||0);a.popup?.remove();if(![...active.values()].some(x=>x.b===a.b))a.b.classList.remove('pressed');
+  active.delete(e.pointerId);clearInterval(a.runtimeTimer);clearTimeout(a.initialHint);clearTimeout(a.holdHint);cancelAnimationFrame(a.hintFrame||0);a.popup?.remove();if(![...active.values()].some(x=>x.b===a.b))a.b.classList.remove('pressed');
   if(!cancel&&(p.x!==a.start.x||p.y!==a.start.y||a.events.length)){
     a.events.push({kind:'move',x:p.x-a.start.x,y:p.y-a.start.y,atMs:ms});
   }
   if(!cancel)a.events.push({kind:'advance',atMs:ms});
   a.events.push({kind:cancel?'cancel':'up',atMs:ms});
+  const beforeAtRelease=stateSnapshot();
+  const process=()=>processFinish(a,p,ms,cancel,beforeAtRelease);
+  if(pendingConfirm){pendingConfirm.queue.push(process);render();return;}
+  process();
+}
+function processFinish(a,p,ms,cancel,beforeAtRelease){
   const before=stateSnapshot();
   try{
     const script=replayScript(a,a.events);
-    const r=JSON.parse(core.trace_profile(source,JSON.stringify(script)));if(!r.ok)throw Error(r.error);
-    const last=r.trace.samples.at(-1),actions=last.dispatchedActions||[];
-    // Canonical geometry selects the local boundary-delete endpoint. Keep its
-    // original noop trace separate from the host-specific edit effect.
-    const hostActions=r.trace.samples.at(-2)?.currentEndpointEntryId==='logger.delete.w'&&last.terminal==='Committed'?[{actionID:'logger.deleteBoundary',arguments:{}}]:actions;
-    const unsupported=!cancel&&last.terminal==='Committed'?applyActions(hostActions):[];
-    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:last.candidateEntryId,actions,hostActions,unsupported,replay:script,replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,before,after:stateSnapshot()});
+    if(a.failed)throw Error('contact runtime already failed');
+    if(!cancel&&(p.x!==a.start.x||p.y!==a.start.y||a.events.length))runtimeStep(a,'move',p.x-a.start.x,p.y-a.start.y,ms);
+    if(!cancel)runtimeStep(a,'advance',0,0,ms);
+    const endpoint=a.snapshot?.currentEndpointEntryId;
+    runtimeStep(a,cancel?'cancel':'up',0,0,ms);
+    const last=a.snapshot;
+    if(referenceLayout&&!cancel&&last.terminal==='Committed'&&endpoint==='logger.delete.w'){
+      const effects=[{actionID:'logger.deleteBoundary',arguments:{}}],prior=stateSnapshot();
+      const unsupported=applyActions(effects);a.unsupported.push(...unsupported);
+      record('runtime-host-effect',{contactId:a.id,endpoint,actions:effects,before:prior,after:stateSnapshot()});
+      a.actions.push(...effects);
+    }
+    const unsupported=a.unsupported;
+    record('result',{contactId:a.id,entryId:a.entryId,layer:a.layer,terminal:last.terminal,candidateEntryId:endpoint,actions:a.actions,runtimeDispatches:a.runtimeDispatches,unsupported,replay:script,replayMode:'legacy-default-semantics',runtimeMode:'stateful-shared-rust',replayDropped:a.replayDropped||0,replayApproximate:!!a.replayDropped,deferred:!!pendingConfirm,beforeAtRelease,before,after:stateSnapshot()});
     if(unsupported.length)$('status').textContent='未対応操作：'+unsupported.join('、');
-    else $('status').textContent='入力可能 · 通常フリック計測';
+    else $('status').textContent=productMode?'入力可能 · ブラウザ内入力':'入力可能 · 通常フリック計測';
     flushLayer();
-  }catch(err){record('error',{contactId:a.id,message:String(err.message||err)});$('status').textContent='判定エラー：'+String(err.message||err);}
+  }catch(err){live.abandon(a.id);record('error',{contactId:a.id,message:String(err.message||err)});$('status').textContent='判定エラー：'+String(err.message||err);flushLayer();}
   render();
 }
 // Key-to-key visual gaps are part of the touch surface. A down in a gap
@@ -560,18 +629,27 @@ for(const [id,property] of [['key-height','heightScale'],['key-bottom','bottomSc
 }
 $('export').addEventListener('click',()=>{
   record('export',{activeContacts:[...active.values()].map(x=>x.id),pendingConfirmation:!!pendingConfirm});
-  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',hostRevision:'sixth-feedback-v1',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
+  const data={schema:'gesture-ime.flick-log.v1',startedAt:startISO,exportedAt:new Date().toISOString(),clock:'performance.now relative to session start; eventMs uses browser event timestamp',coordinateUnit:'CSS px, viewport',profileId:profile.id,profileVersion:profile.version,layoutVariant:'simeji-reference-v4',hostRevision:'stateful-runtime-v1',calibration:{...calibration},dictionarySource:dictSource,contacts,dropped,records,final:stateSnapshot()};
   const url=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='flick-log-'+startISO.replace(/[:.]/g,'-')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 });
 $('reset').addEventListener('click',()=>{
-  if(active.size||pendingConfirm||!confirm('入力と未保存のログを消して、新しい計測を始めますか？'))return;
-  committed='';reading='';caret=0;readingCaret=0;anchor=null;changed();requestedReading=null;candidateReading='';converted=[];conversionGeneration++;clearTimeout(conversionTimer);records=[];contacts=0;dropped=0;seq=0;sessionStart=performance.now();startISO=new Date().toISOString();layerStack=[];pendingLayer=null;showLayer('layer.ja');render();
+  if(active.size||pendingConfirm||!confirm(productMode?'入力を消しますか？':'入力と未保存のログを消して、新しい計測を始めますか？'))return;
+  committed='';reading='';caret=0;readingCaret=0;anchor=null;changed();requestedReading=null;candidateReading='';converted=[];conversionGeneration++;clearTimeout(conversionTimer);records=[];contacts=0;dropped=0;seq=0;sessionStart=performance.now();startISO=new Date().toISOString();pendingLayers=[];live.free();live=new core.WebInputRuntime(source);showLayer(initialLayerId,JSON.parse(live.layer('set',initialLayerId)));render();
 });
+if(productMode){
+  document.title='Gesture IME — 実入力';$('page-heading').textContent='Gesture IME';$('export').hidden=true;$('stats').hidden=true;$('reset').textContent='入力を消す';$('copy-text').hidden=false;$('log-description').hidden=true;
+  $('back-link').addEventListener('click',e=>{if(parent!==window){e.preventDefault();parent.postMessage({kind:'gesture-ime.input-close'},location.origin);}});
+  $('copy-text').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('output').textContent);$('status').textContent='コピーしました';}catch{ $('status').textContent='コピー出来ません。入力欄を長押しして選択してください。';}});
+}
 async function boot(){
   try{
     core=await import('./wasm/gesture_ime_core_web.js');await core.default(new URL('./wasm/gesture_ime_core_web_bg.wasm',import.meta.url));
-    const res=await fetch('./default-ja.json');if(!res.ok)throw Error('Profile '+res.status);profile=JSON.parse(await res.text());
+    const handoff=await productProfile;
+    referenceLayout=!handoff||handoff.reference===true;
+    if(handoff&&!referenceLayout){if(typeof handoff.profileJSON!=='string'||handoff.profileJSON.length>2000000)throw Error('Profile受渡し形式が不正');profile=JSON.parse(handoff.profileJSON);}
+    else{const res=await fetch('./default-ja.json');if(!res.ok)throw Error('Profile '+res.status);profile=JSON.parse(await res.text());}
+    if(referenceLayout){
     // Only the experiment uses the standard bottom-row positions; the editor/native Profile stays unchanged.
     const root=profile.boards.find(b=>b.id==='board.ja.root');
     const small=root.entries.find(e=>e.id==='kana.transform'), emoji=root.entries.find(e=>e.id==='utility.open');
@@ -601,9 +679,12 @@ async function boot(){
     for(const b of profile.boards.filter(b=>['board.ja.root','board.numbers.root','board.alpha.root','board.symbols.root'].includes(b.id))){
       const entry=b.entries.find(e=>e.id==='edit.delete');entry.resolver.default=transition(entry.id,0,0,'⌫',deleteBoard.id).resolver.default;
     }
+    }
     source=JSON.stringify(profile);
     const result=JSON.parse(core.inspect_profile(source));if(!result.ok)throw Error(result.error);layers=result.profile.layers;
-    applyCalibration();showLayer(result.profile.initialLayerId);$('status').textContent='入力可能 · 通常フリック計測';$('reset').disabled=false;render();
+    live=new core.WebInputRuntime(source);
+    initialLayerId=!referenceLayout&&layers.some(l=>l.id===handoff?.layerId)?handoff.layerId:result.profile.initialLayerId;
+    applyCalibration();showLayer(initialLayerId,JSON.parse(live.layer('set',initialLayerId)));$('status').textContent=productMode?'入力可能 · ブラウザ内入力':'入力可能 · 通常フリック計測';$('reset').disabled=false;render();
     loadConversion();
   }catch(e){$('status').textContent='初期化失敗：'+String(e.message||e);core=null;}
 }
