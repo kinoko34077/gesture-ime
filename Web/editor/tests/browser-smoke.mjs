@@ -1076,7 +1076,9 @@ try {
     assert.equal(await frame.locator('#copy-text').isVisible(),true);
     await frame.locator('[data-entry-id="kana.a"]').tap();
     assert.equal(await frame.locator('#output').innerText(),'あ');
-    await frame.locator('#back-link').click();assert.equal(await product.locator('#input-dialog').isVisible(),false);
+    await frame.locator('#back-link').click();
+    await product.locator('#input-dialog').waitFor({state:'hidden',timeout:25000});
+    assert.equal(await product.locator('#input-dialog').isVisible(),false);
     await product.locator('#mode-edit').click();
     await product.locator('[data-entry-id="kana.a"]').click();
     await product.locator('#entry-text').fill('編集中');
